@@ -1,10 +1,69 @@
-param([ValidateSet('Modern','Legacy')][string]$Profile = 'Modern')
+param(
+    [ValidateSet('Modern','Legacy')][string]$Profile = 'Modern',
+    [switch]$PrivateBase
+)
 $ErrorActionPreference = 'Stop'
 $name = "OpenCoverStudio-NVIDIA-$Profile"
-.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --windowed --onedir --name $name --icon "assets/图标.ico" --paths src --add-data "src/opencover/workers/rvc_training_runtime.py;workers" --add-data "assets;assets" --add-data "config;config" --add-data "src/opencover/workers/vevo2_runtime.py;workers" --add-data "src/opencover/workers/diffsinger_legacy_runtime.py;workers" --add-data "src/opencover/workers/espnet_visinger2_runtime.py;workers" --add-data "src/opencover/workers/alignment_runtime.py;workers" --add-data "src/opencover/workers/score_refinement_runtime.py;workers" --add-data "src/opencover/workers/rvc_batch_runtime.py;workers" app.py
+$python = '.venv\Scripts\python.exe'
+$iconSource = 'assets\图标.jpg'
+$icon = 'build\图标.ico'
+
+if (-not (Test-Path -LiteralPath $iconSource)) {
+    throw "缺少图标源文件：$iconSource"
+}
+New-Item -ItemType Directory -Path 'build' -Force | Out-Null
+& $python -c "from PIL import Image; image=Image.open(r'$iconSource').convert('RGBA'); image.save(r'$icon', format='ICO', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+if ($LASTEXITCODE -ne 0) { throw '图标转换失败' }
+
+$guiArgs = @(
+    '-m', 'PyInstaller', '--noconfirm', '--clean', '--windowed', '--onedir',
+    '--name', $name, '--icon', $icon, '--paths', 'src',
+    '--add-data', 'assets;assets', '--add-data', 'config;config'
+)
+$workerArgs = @(
+    '-m', 'PyInstaller', '--noconfirm', '--clean', '--console', '--onefile',
+    '--name', 'OpenCoverStudioWorker', '--paths', 'src'
+)
+$trainingRuntime = 'src/opencover/workers/rvc_training_runtime.py;workers'
+$guiArgs += @('--add-data', $trainingRuntime)
+$workerArgs += @('--add-data', $trainingRuntime)
+
+if ($PrivateBase) {
+    $excludedModules = @(
+        'opencover.lyrics',
+        'opencover.pipelines.lyric_cover',
+        'opencover.workers.lyric_cover_worker',
+        'opencover.pipelines.lyric_recognition',
+        'opencover.workers.lyric_recognition_worker'
+    )
+    foreach ($module in $excludedModules) {
+        $guiArgs += @('--exclude-module', $module)
+        $workerArgs += @('--exclude-module', $module)
+    }
+} else {
+    $lyricRuntimeFiles = @(
+        'yue2_runtime.py',
+        'alignment_runtime.py',
+        'rvc_batch_runtime.py',
+        'vocalparse_runtime.py'
+    )
+    foreach ($runtimeFile in $lyricRuntimeFiles) {
+        $data = "src/opencover/workers/$runtimeFile;workers"
+        $guiArgs += @('--add-data', $data)
+        $workerArgs += @('--add-data', $data)
+    }
+}
+
+$guiArgs += 'app.py'
+& $python @guiArgs
+if ($LASTEXITCODE -ne 0) { throw 'GUI 打包失败' }
 $release = Join-Path 'dist' $name
-.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --console --onefile --name OpenCoverStudioWorker --paths src --add-data "src/opencover/workers/rvc_training_runtime.py;workers" --add-data "src/opencover/workers/vevo2_runtime.py;workers" --add-data "src/opencover/workers/diffsinger_legacy_runtime.py;workers" --add-data "src/opencover/workers/espnet_visinger2_runtime.py;workers" --add-data "src/opencover/workers/alignment_runtime.py;workers" --add-data "src/opencover/workers/score_refinement_runtime.py;workers" --add-data "src/opencover/workers/rvc_batch_runtime.py;workers" worker_entry.py
+
+$workerArgs += 'worker_entry.py'
+& $python @workerArgs
+if ($LASTEXITCODE -ne 0) { throw 'Worker 打包失败' }
 Copy-Item -LiteralPath 'dist\OpenCoverStudioWorker.exe' -Destination $release -Force
+
 # Local test songs and the derived Jingque preview source are valid local QA
 # inputs, but their redistribution rights are not established.
 $localOnlyAssets = @(
@@ -35,5 +94,4 @@ New-Item -ItemType Directory -Path (Join-Path $release 'weights\rvc\user_models'
 New-Item -ItemType Directory -Path (Join-Path $release 'weights\ddsp\bundled') -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $release 'weights\ddsp\user_models') -Force | Out-Null
 
-# 白菜和祥子均是仅限本机使用的音色，公开构建不复制任何权重。
 Write-Host "Built dist/$name/$name.exe and hidden-launch worker protocol executable."

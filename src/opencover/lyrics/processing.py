@@ -5,7 +5,6 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-
 _TIMESTAMP = re.compile(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
 _END_TIMESTAMP = re.compile(r"\[end:(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]")
 _METADATA = re.compile(r"^\[(?:ar|al|ti|by|offset|re|ve):", re.IGNORECASE)
@@ -52,6 +51,11 @@ def decode_lyrics_file(path: Path) -> str:
     raise ValueError("无法识别歌词编码；请转换为 UTF-8、GBK 或常见日文编码")
 
 
+def lyric_text_identity(text: str) -> str:
+    """Ignore punctuation, case and spacing when comparing sung lines."""
+    return "".join(character.lower() for character in text if character.isalnum())
+
+
 def parse_lyrics(text: str) -> list[LyricCue]:
     cues: list[LyricCue] = []
     for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
@@ -79,7 +83,11 @@ def parse_lyrics(text: str) -> list[LyricCue]:
             tag_free = re.sub(r"\[[^]]+\]", "", cleaned).strip()
             if tag_free:
                 cues.append(LyricCue(tag_free, None))
-    return sorted(cues, key=lambda cue: cue.start or 0.0) if any(c.start is not None for c in cues) else cues
+    return (
+        sorted(cues, key=lambda cue: cue.start or 0.0)
+        if any(c.start is not None for c in cues)
+        else cues
+    )
 
 
 def lyrics_language(text: str) -> str:
@@ -95,7 +103,9 @@ def timed_lyrics_from_alignment(original: str, alignment: dict[str, object], dur
     lines = [cue.text for cue in parse_lyrics(original)]
     raw_segments = alignment.get("segments")
     if not isinstance(raw_segments, list) or len(raw_segments) != len(lines):
-        raise ValueError(f"自动对齐返回 {len(raw_segments or []) if isinstance(raw_segments, list) else 0} 段，但原歌词有 {len(lines)} 行")
+        raise ValueError(
+            f"自动对齐返回 {len(raw_segments or []) if isinstance(raw_segments, list) else 0} 段，但原歌词有 {len(lines)} 行"
+        )
     result: list[str] = []
     last_start = -1.0
     for line, raw in zip(lines, raw_segments):
@@ -125,12 +135,17 @@ def timed_lyrics_from_alignment(original: str, alignment: dict[str, object], dur
         seconds = start - minutes * 60
         end_minutes = int(end // 60)
         end_seconds = end - end_minutes * 60
-        result.append(f"[{minutes:02d}:{seconds:05.2f}][end:{end_minutes:02d}:{end_seconds:05.2f}]{line}")
+        result.append(
+            f"[{minutes:02d}:{seconds:05.2f}][end:{end_minutes:02d}:{end_seconds:05.2f}]{line}"
+        )
     return "\n".join(result)
 
 
 def timed_lyrics_from_transcription(
-    transcription: dict[str, object], duration: float, *, language: str = "zh",
+    transcription: dict[str, object],
+    duration: float,
+    *,
+    language: str = "zh",
 ) -> str:
     """Validate ASR output and turn singing segments into an internal LRC."""
     raw_segments = transcription.get("segments")
@@ -215,11 +230,13 @@ def lyric_edit_count(original: str, replacement: str) -> int:
     for old_index, old_character in enumerate(original_units, start=1):
         current = [old_index]
         for new_index, new_character in enumerate(replacement_units, start=1):
-            current.append(min(
-                current[-1] + 1,
-                previous[new_index] + 1,
-                previous[new_index - 1] + (old_character != new_character),
-            ))
+            current.append(
+                min(
+                    current[-1] + 1,
+                    previous[new_index] + 1,
+                    previous[new_index - 1] + (old_character != new_character),
+                )
+            )
         previous = current
     return previous[-1]
 
@@ -270,16 +287,20 @@ def split_dense_rewrite_segment(
             right_start = character_timings[boundary][0]
             time_boundaries.append(max(0.0, min(segment.duration, (left_end + right_start) / 2)))
         time_boundaries.append(segment.duration)
-        if any(time_boundaries[index] <= time_boundaries[index - 1] for index in range(1, len(time_boundaries))):
+        if any(
+            time_boundaries[index] <= time_boundaries[index - 1]
+            for index in range(1, len(time_boundaries))
+        ):
             raise ValueError("高密度改词无法在原唱字间隙形成有效切片")
         within_limits = all(
             time_boundaries[index + 1] - time_boundaries[index] <= maximum_duration + 1e-6
             and old_boundaries[index + 1] - old_boundaries[index] <= maximum_characters
             and new_boundaries[index + 1] - new_boundaries[index] <= maximum_characters
             and lyric_edit_count(
-                "".join(original[old_boundaries[index]:old_boundaries[index + 1]]),
-                "".join(replacement[new_boundaries[index]:new_boundaries[index + 1]]),
-            ) <= maximum_edits
+                "".join(original[old_boundaries[index] : old_boundaries[index + 1]]),
+                "".join(replacement[new_boundaries[index] : new_boundaries[index + 1]]),
+            )
+            <= maximum_edits
             for index in range(count)
         )
         if within_limits or count >= maximum_count:
@@ -297,25 +318,31 @@ def split_dense_rewrite_segment(
         )
         if any(end <= start for start, end in local_timings):
             raise ValueError("高密度改词切片截断了原唱字边界")
-        planned.append(LyricSegment(
-            segment.start + slice_start,
-            segment.start + slice_end,
-            "".join(original[old_start:old_end]),
-            "".join(replacement[new_start:new_end]),
-            local_timings,
-            segment.start,
-            segment.end,
-            "".join(original),
-            tuple(character_timings),
-        ))
+        planned.append(
+            LyricSegment(
+                segment.start + slice_start,
+                segment.start + slice_end,
+                "".join(original[old_start:old_end]),
+                "".join(replacement[new_start:new_end]),
+                local_timings,
+                segment.start,
+                segment.end,
+                "".join(original),
+                tuple(character_timings),
+            )
+        )
     return planned
 
 
 def replace_segment_timings(
-    segment: LyricSegment, character_timings: list[tuple[float, float]],
+    segment: LyricSegment,
+    character_timings: list[tuple[float, float]],
 ) -> LyricSegment:
     return LyricSegment(
-        segment.start, segment.end, segment.original_text, segment.new_text,
+        segment.start,
+        segment.end,
+        segment.original_text,
+        segment.new_text,
         tuple(character_timings),
     )
 
@@ -326,7 +353,11 @@ def _split_text(text: str, count: int) -> list[str]:
         return [compact]
     characters = list(compact)
     return [
-        "".join(characters[round(index * len(characters) / count):round((index + 1) * len(characters) / count)]).strip()
+        "".join(
+            characters[
+                round(index * len(characters) / count) : round((index + 1) * len(characters) / count)
+            ]
+        ).strip()
         for index in range(count)
     ]
 
@@ -344,7 +375,8 @@ def _redistribute(lines: list[str], weights: list[int]) -> list[str]:
         cumulative += weight
         boundaries.append(round(len(joined) * cumulative / total))
     boundaries.append(len(joined))
-    return [joined[boundaries[i]:boundaries[i + 1]].strip() for i in range(len(weights))]
+    return [joined[boundaries[i] : boundaries[i + 1]].strip() for i in range(len(weights))]
+
 
 def adaptive_chunk_count(duration: float, *, minimum: float = 5.0, maximum: float = 9.0) -> int:
     """Choose a near 5-9 second phrase count without creating tiny tails."""
@@ -358,8 +390,6 @@ def adaptive_chunk_count(duration: float, *, minimum: float = 5.0, maximum: floa
     return max(1, math.floor(duration / minimum))
 
 
-
-
 def split_lyric_segments(segments: list[LyricSegment]) -> list[LyricSegment]:
     """Split already-timed lyric lines without changing their total text."""
     planned: list[LyricSegment] = []
@@ -371,12 +401,25 @@ def split_lyric_segments(segments: list[LyricSegment]) -> list[LyricSegment]:
             part_start = segment.start + segment.duration * index / count
             part_end = segment.start + segment.duration * (index + 1) / count
             if new_parts[index]:
-                planned.append(LyricSegment(
-                    part_start, part_end, old_parts[index] or segment.original_text, new_parts[index],
-                ))
+                planned.append(
+                    LyricSegment(
+                        part_start,
+                        part_end,
+                        old_parts[index] or segment.original_text,
+                        new_parts[index],
+                    )
+                )
     return planned
 
-def build_lyric_segments(original: str, replacement: str, duration: float, strategy: str = "均衡", *, split_phrases: bool = True) -> list[LyricSegment]:
+
+def build_lyric_segments(
+    original: str,
+    replacement: str,
+    duration: float,
+    strategy: str = "均衡",
+    *,
+    split_phrases: bool = True,
+) -> list[LyricSegment]:
     if not 0.5 <= duration <= 4 * 60 * 60:
         raise ValueError("输入音频时长不受支持")
     original_cues = parse_lyrics(original)
@@ -408,7 +451,7 @@ def build_lyric_segments(original: str, replacement: str, duration: float, strat
         total = sum(weights)
         cursor = 0.0
         for index, cue in enumerate(original_cues):
-            end = duration if index == line_count - 1 else duration * sum(weights[:index + 1]) / total
+            end = duration if index == line_count - 1 else duration * sum(weights[: index + 1]) / total
             base.append((cursor, end, cue.text))
             cursor = end
 

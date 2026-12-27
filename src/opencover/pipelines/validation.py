@@ -1,6 +1,10 @@
 """Shared user option checks for both cover workflows."""
 
 
+class PreflightError(RuntimeError):
+    """User inputs or required components failed validation."""
+
+
 def cover_option_issues(pitch: int, balance: str, output_format: str, memory_profile: str) -> list[str]:
     issues = []
     if output_format.lower() not in {"wav", "flac", "mp3"}:

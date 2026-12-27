@@ -13,7 +13,7 @@ import soundfile as sf
 @pytest.mark.parametrize('generator',['soulx','acestep','vevo2','visinger2','auto'])
 def test_job_submission_rejects_retired_generators_before_creating_a_job(tmp_path: Path,generator):
     manager=JobManager(Database(tmp_path/'test.sqlite'),tmp_path)
-    with pytest.raises(ValueError,match='GAME'):
+    with pytest.raises(ValueError,match='YuE2'):
         manager.submit_lyric({'options':{'generator':generator}})
     assert not (tmp_path/'workspace/jobs').exists()
 

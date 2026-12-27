@@ -29,7 +29,7 @@ def finalize(edition):
         if path.is_symlink():raise RuntimeError('Package contains a symlink: '+str(path))
         if path.is_file() and (path.name=='pyvenv.cfg' or path.suffix in ('.pyc','.pyo')):
             raise RuntimeError('Package contains runtime residue: '+str(path))
-    feature='不含改词翻唱、自动识词及其运行时。' if edition=='lite' else '包含 GAME + DiffSinger 改词翻唱，以及 VocalParse 自动识词。'
+    feature='不含改词翻唱、自动识词及其运行时。' if edition=='lite' else '包含 YuE2 改词翻唱，以及 VocalParse 自动识词。'
     notes=f'''OpenCover Studio 测试版 0.2
 {'轻量版' if edition=='lite' else '完整版'}
 
@@ -56,7 +56,7 @@ def finalize(edition):
 本次验证
 相关自动化测试 75 项通过；最终冻结 GUI 已检查。
 RVC、DDSP 已在成品环境完成约 12 秒真实 GPU 转换和最终混音导出。
-完整版已完成纯文本歌词到 GAME + DiffSinger 改词混音的真实 GPU 任务。
+完整版的改词入口使用 YuE2。请在部署机器上核对 GPU 运行环境与导出时长。
 迁移验证使用同一台电脑的另一目录和盘符映射，不等同于另一台实体电脑测试。
 PACKAGE_SHA256.txt 列出包内文件校验值；压缩包旁另有整个 ZIP 的 SHA-256。
 此包不携带开发机环境、历史任务、测试歌曲、访问凭据或演示视频。

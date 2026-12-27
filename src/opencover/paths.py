@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,3 +53,14 @@ class AppPaths:
             self.ffmpeg,
         ):
             path.mkdir(parents=True, exist_ok=True)
+
+
+def ffmpeg_path(root: Path) -> Path | None:
+    local = root / "ffmpeg" / "bin" / "ffmpeg.exe"
+    if local.is_file():
+        return local
+    nested = next((path for path in (root / "ffmpeg").glob("*/bin/ffmpeg.exe") if path.is_file()), None)
+    if nested:
+        return nested
+    found = shutil.which("ffmpeg")
+    return Path(found) if found else None

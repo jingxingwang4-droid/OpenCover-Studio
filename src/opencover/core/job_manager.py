@@ -1,270 +1,343 @@
+"""Qt process lifecycle, durable task states and UTF-8 worker streams."""
+
 from __future__ import annotations
 
-import json
 import logging
-import os
-import shutil
-import subprocess
-import sys
 import uuid
-from datetime import datetime, timezone
+from collections import OrderedDict
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, Signal
+from PySide6.QtCore import QLockFile, QObject, QProcess, QTimer, Signal
 
-from opencover.storage.database import Database
 from opencover.models.registry import ModelRegistry
-from opencover.adapters.base import _decode_output
+from opencover.pipelines.requests import lyric_options
+from opencover.pipelines.validation import PreflightError
+from opencover.storage.database import Database
+
+from .files import write_json
+from .job_history import snapshot_lyric_midi as snapshot_lyric_midi
+from .job_stream import append_log, lines
+from .processes import terminate_tree, worker_command, worker_process
 from .worker_protocol import WorkerEvent
 
 LOG = logging.getLogger(__name__)
+ACTIVE = ("pending", "running")
 
 
-def snapshot_lyric_midi(record: dict[str, object], job_dir: Path) -> dict[str, object]:
-    """Preserve score attachments when importing historical task records."""
-    if record.get("kind") != "lyric" or not isinstance(record.get("options"), dict):
-        return record
-    options = dict(record["options"])
-    if options.get("midi_path"):
-        from opencover.lyrics.midi import load_midi
-        source = Path(str(options["midi_path"]))
-        load_midi(source)
-        target = job_dir / "melody.mid"
-        shutil.copy2(source, target)
-        options.update(midi_path=str(target), midi_original_name=source.name)
-    for key, target_name in (
-        ("soulx_prompt_metadata_path", "soulx_prompt.json"),
-        ("soulx_target_metadata_path", "soulx_target.json"),
-    ):
-        value = str(options.get(key, "")).strip()
-        if not value:
-            continue
-        source = Path(value)
-        if not source.is_file():
-            raise FileNotFoundError(f"SoulX metadata 已被移动或删除：{source.name}")
-        if source.stat().st_size > 2 * 1024 * 1024:
-            raise ValueError("SoulX metadata 不能超过 2 MiB")
-        try:
-            json.loads(source.read_text(encoding="utf-8-sig"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"SoulX metadata 不是有效的 UTF-8 JSON：{source.name}") from exc
-        target = job_dir / target_name
-        shutil.copy2(source, target)
-        options[key] = str(target)
-        options[key.replace("_path", "_original_name")] = source.name
-    return {**record, "options": options}
+class ManagerAlreadyRunning(RuntimeError):
+    pass
 
 
 class JobManager(QObject):
+    """Persist requests before launching them. Only one model may own the local GPU."""
+
+    submitted = Signal(str)
     event = Signal(str, object)
     finished = Signal(str, bool)
 
     def __init__(self, database: Database, root: Path, parent: QObject | None = None):
         super().__init__(parent)
         self.database = database
-        self.root = root
+        self.root = root.resolve()
+        self.jobs_dir = self.root / "workspace/jobs"
+        # Acquire before recovering records: another live manager owns its jobs.
+        self._instance_lock = QLockFile(str(database.path.resolve()) + ".manager.lock")
+        self._instance_lock.setStaleLockTime(0)
+        if not self._instance_lock.tryLock(0):
+            raise ManagerAlreadyRunning(
+                "此工作目录已有 OpenCover Studio 在运行，请使用已打开的窗口或托盘图标。"
+            )
+        self.destroyed.connect(self._instance_lock.unlock)
         self.recovered_jobs = database.recover_interrupted_jobs()
         self.processes: dict[str, QProcess] = {}
-        self.buffers: dict[str, str] = {}
+        self.buffers: dict[str, bytes] = {}
+        self._errors: dict[str, bytes] = {}
+        self._results: dict[str, WorkerEvent] = {}
+        self._pending: OrderedDict[str, Path] = OrderedDict()
+        self._cancelled: set[str] = set()
+        self._progress: dict[str, tuple[str | None, int | None]] = {}
+        self._drain_timer = QTimer(self)
+        self._drain_timer.setSingleShot(True)
+        self._drain_timer.timeout.connect(self._drain)
 
     def submit_original(self, payload: dict[str, object]) -> str:
-        job_id = uuid.uuid4().hex
-        record = {**payload, "id": job_id, "kind": "original", "root": str(self.root)}
-        return self._submit(record, "opencover.workers.original_cover_worker")
+        return self._submit("original", payload)
 
     def submit_training(self, payload: dict[str, object]) -> str:
         from opencover.pipelines.voice_training import VoiceTrainingPipeline
-        if self.running():
-            raise RuntimeError("请等待当前任务结束后再开始训练")
-        VoiceTrainingPipeline(self.root).preflight(Path(str(payload["input_path"])), payload.get("options", {}))
-        record = {**payload, "id": uuid.uuid4().hex, "kind": "training", "root": str(self.root), "engine": "rvc", "model_id": "training"}
-        return self._submit(record, "opencover.workers.voice_training_worker")
+
+        VoiceTrainingPipeline(self.root).preflight(
+            Path(str(payload["input_path"])), payload.get("options", {})
+        )
+        return self._submit("training", {**payload, "engine": "rvc", "model_id": "training"})
 
     def submit_preview(self, model_id: str) -> str:
         model = ModelRegistry(self.root / "weights").get(model_id)
         if model is None:
             raise ValueError("找不到所选音色")
-        source_dir = self.root / "assets" / "preview_sources"
-        source = next(
-            (source_dir / name for name in ("jingque_first_line.wav", "neutral_melody.wav") if (source_dir / name).is_file()),
-            None,
-        )
+        source_dir = self.root / "assets/preview_sources"
+        names = ("jingque_first_line.wav", "neutral_melody.wav")
+        source = next((source_dir / name for name in names if (source_dir / name).is_file()), None)
         if source is None:
             raise FileNotFoundError("标准试听干声未安装")
-        job_id = uuid.uuid4().hex
-        record = {
-            "id": job_id,
-            "kind": "preview",
-            "root": str(self.root),
-            "input_path": str(source),
-            "engine": model.engine,
-            "model_id": model.id,
-            "options": {},
-        }
-        return self._submit(record, "opencover.workers.preview_worker")
+        return self._submit(
+            "preview", {"input_path": str(source), "engine": model.engine, "model_id": model.id}
+        )
 
     def submit_lyric(self, payload: dict[str, object]) -> str:
-        options = payload.get("options", {})
-        if not isinstance(options, dict) or options.get("generator", "diffsinger") != "diffsinger":
-            raise ValueError("当前改词翻唱只支持 GAME + DiffSinger，请重新创建历史任务")
-        if any(options.get(key) for key in ("midi_path", "soulx_prompt_metadata_path", "soulx_target_metadata_path")):
-            raise ValueError("词谱由后台自动生成，请只提供音频和新旧歌词")
-        payload = {**payload, "options": {**options, "generator": "diffsinger"}}
-        job_id = uuid.uuid4().hex
-        record = {**payload, "id": job_id, "kind": "lyric", "root": str(self.root)}
-        return self._submit(record, "opencover.workers.lyric_cover_worker")
+        try:
+            options = lyric_options(payload)
+        except PreflightError as exc:
+            raise ValueError(str(exc)) from exc
+        return self._submit("lyric", {**payload, "options": options})
 
     def submit_lyric_recognition(self, input_path: str) -> str:
-        job_id = uuid.uuid4().hex
-        record = {
-            "id": job_id, "kind": "lyric_recognition", "root": str(self.root),
-            "input_path": input_path, "engine": "vocalparse", "model_id": "vocalparse",
-            "options": {},
-        }
         return self._submit(
-            record, "opencover.workers.lyric_recognition_worker",
+            "lyric_recognition",
+            {
+                "input_path": input_path,
+                "engine": "vocalparse",
+                "model_id": "vocalparse",
+            },
+        )
+
+    def submit_export(self, source_job_id: str, output_format: str) -> str:
+        source = self.database.get_job(source_job_id)
+        if (
+            not source
+            or source["kind"] not in {"original", "lyric", "export"}
+            or source["status"] != "completed"
+        ):
+            raise ValueError("请选择一首已完成的翻唱")
+        from opencover.core.job_history import export_source
+
+        path = export_source(self.jobs_dir, source)
+        return self._submit(
+            "export",
+            dict(
+                input_path=str(path),
+                engine=source["engine"],
+                model_id=source["model_id"],
+                options=dict(
+                    output_format=output_format.lower(),
+                    source_job_id=source_job_id,
+                    title=Path(str(source["output_path"])).stem,
+                ),
+            ),
         )
 
     def submit_resource(self, resource_id: str, *, install: bool = True) -> str:
-        job_id = uuid.uuid4().hex
-        record = {
-            "id": job_id, "kind": "resource", "root": str(self.root),
-            "input_path": resource_id, "engine": "resource", "model_id": resource_id,
-            "options": {"install": install},
-        }
-        return self._submit(record, "opencover.workers.resource_worker")
-
-    def _submit(self, record: dict[str, object], source_module: str) -> str:
-        job_id = str(record["id"])
-        job_dir = self.root / "workspace" / "jobs" / job_id
-        job_dir.mkdir(parents=True, exist_ok=False)
-        try:
-            record = snapshot_lyric_midi(record, job_dir)
-        except (OSError, ValueError):
-            shutil.rmtree(job_dir)
-            raise
-        self.database.create_job(record)
-        request_path = job_dir / "request.json"
-        request_path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
-        (job_dir / "worker.log").write_text(
-            f"{datetime.now(timezone.utc).isoformat()} [manager] job={job_id} kind={record['kind']} worker={source_module}\n",
-            encoding="utf-8",
+        return self._submit(
+            "resource",
+            {
+                "input_path": resource_id,
+                "engine": "resource",
+                "model_id": resource_id,
+                "options": {"install": install},
+            },
         )
-        process = QProcess(self)
-        if os.name == "nt" and hasattr(process, "setCreateProcessArgumentsModifier"):
-            def hide_console(arguments):  # type: ignore[no-untyped-def]
-                arguments.flags |= 0x08000000  # CREATE_NO_WINDOW
-            process.setCreateProcessArgumentsModifier(hide_console)
-        process.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
-        process.setWorkingDirectory(str(self.root))
-        environment = QProcessEnvironment.systemEnvironment()
-        source_dir = str(self.root / "src")
-        environment.insert("PYTHONPATH", source_dir + os.pathsep + environment.value("PYTHONPATH"))
-        process_temp = self.root / "workspace" / "tmp" / "worker_processes"
-        process_temp.mkdir(parents=True, exist_ok=True)
-        environment.insert("TEMP", str(process_temp))
-        environment.insert("TMP", str(process_temp))
-        process.setProcessEnvironment(environment)
-        process.readyReadStandardOutput.connect(lambda jid=job_id: self._read(jid))
-        process.readyReadStandardError.connect(lambda jid=job_id: self._read_error(jid))
-        process.finished.connect(lambda code, status, jid=job_id: self._done(jid, code))
-        process.errorOccurred.connect(lambda error, jid=job_id: self._process_error(jid, error))
-        self.processes[job_id] = process
-        self.buffers[job_id] = ""
-        self.database.update_job(job_id, status="running", stage="validate")
-        if getattr(sys, "frozen", False):
-            worker = self.root / "OpenCoverStudioWorker.exe"
-            if not worker.is_file():
-                self.database.update_job(job_id, status="failed", error="发行包缺少 OpenCoverStudioWorker.exe")
-                self.processes.pop(job_id, None); self.buffers.pop(job_id, None)
-                raise FileNotFoundError("发行包缺少 OpenCoverStudioWorker.exe")
-            process.start(str(worker), [str(request_path)])
+
+    def _submit(self, kind: str, payload: dict[str, object]) -> str:
+        job_id = uuid.uuid4().hex
+        record = {"options": {}, **payload, "id": job_id, "kind": kind, "root": str(self.root)}
+        job_dir = self.jobs_dir / job_id
+        job_dir.mkdir(parents=True, exist_ok=False)
+        request_path = job_dir / "request.json"
+        # Never leave a pending database row for a request that failed to serialize.
+        try:
+            write_json(request_path, record)
+            self.database.create_job(record)
+        except Exception:
+            request_path.unlink(missing_ok=True)
+            job_dir.rmdir()
+            raise
+        self._append_log(job_id, "manager", f"job={job_id} kind={kind} worker=opencover.workers")
+        if self.processes or self._pending:
+            self._pending[job_id] = request_path
+            self._append_log(job_id, "manager", f"queued={len(self._pending)}")
         else:
-            process.start(sys.executable, ["-m", source_module, str(request_path)])
+            self._launch(job_id, request_path)
+        self.submitted.emit(job_id)
         return job_id
 
+    def _launch(self, job_id: str, request_path: Path) -> None:
+        try:
+            program, arguments = self._command(request_path)
+            process = self._new_process(job_id)
+            self.processes[job_id] = process
+            self.buffers[job_id] = b""
+            self._errors[job_id] = b""
+            if not self.database.update_job(
+                job_id, only_if=("pending",), status="running", stage="validate"
+            ):
+                raise RuntimeError("任务已经取消或删除")
+            process.start(program, arguments)
+        except Exception as exc:
+            self._launch_failed(job_id, str(exc))
+            self._release(job_id)
+            raise
+
+    def _drain(self) -> None:
+        # Turn an asynchronous launch failure into one failed job and continue in order.
+        if self.processes or not self._pending:
+            return
+        job_id, request = self._pending.popitem(last=False)
+        try:
+            self._launch(job_id, request)
+        except Exception:
+            LOG.exception("排队任务启动失败 %s", job_id)
+            self.finished.emit(job_id, False)
+            self._drain_timer.start(0)
+        else:
+            self.event.emit(job_id, WorkerEvent(type="status", message="正在检查任务"))
+
+    def _command(self, request_path: Path) -> tuple[str, list[str]]:
+        return worker_command(self.root, request_path)
+
+    def _new_process(self, job_id: str) -> QProcess:
+        process = worker_process(self, self.root)
+        process.readyReadStandardOutput.connect(lambda: self._read(job_id))
+        process.readyReadStandardError.connect(lambda: self._read_error(job_id))
+        process.finished.connect(
+            lambda code, status: self._done(
+                job_id,
+                code if status == QProcess.ExitStatus.NormalExit else code or -1,
+            )
+        )
+        process.errorOccurred.connect(lambda error: self._process_error(job_id, error))
+        return process
+
     def cancel(self, job_id: str) -> None:
-        process = self.processes.get(job_id)
-        if process and process.state() != QProcess.ProcessState.NotRunning:
-            self.database.update_job(job_id, status="cancelled", error="用户取消")
-            pid = int(process.processId())
-            if os.name == "nt" and pid > 0:
-                subprocess.run(
-                    ["taskkill.exe", "/PID", str(pid), "/T", "/F"],
-                    capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), shell=False,
-                )
-            else:
-                process.terminate()
-                if not process.waitForFinished(3000):
-                    process.kill()
+        if job_id not in self._pending and job_id not in self.processes:
+            return
+        if not self.database.update_job(job_id, only_if=ACTIVE, status="cancelled", error="用户取消"):
+            return
+        self._append_log(job_id, "manager", "cancelled")
+        if self._pending.pop(job_id, None) is not None:
+            self.finished.emit(job_id, False)
+            return
+        self._cancelled.add(job_id)
+        terminate_tree(self, self.processes[job_id])
+
+    def cancel_all(self) -> None:
+        # Remove queued work first so a fast exit cannot start a new worker.
+        for job_id in (*self._pending, *self.processes):
+            self.cancel(job_id)
+
+    def position(self, job_id: str) -> int:
+        """One-based waiting position or zero for jobs outside the waiting list."""
+        return next((i for i, key in enumerate(self._pending, 1) if key == job_id), 0)
+
+    def active_count(self) -> int:
+        return len(self.processes) + len(self._pending)
 
     def running(self) -> bool:
-        return any(p.state() != QProcess.ProcessState.NotRunning for p in self.processes.values())
+        return bool(self.processes or self._pending)
 
     def _read(self, job_id: str) -> None:
-        process = self.processes[job_id]
-        text = _decode_output(bytes(process.readAllStandardOutput()))
-        self._append_log(job_id, "stdout", text)
-        self.buffers[job_id] += text
-        while "\n" in self.buffers[job_id]:
-            line, self.buffers[job_id] = self.buffers[job_id].split("\n", 1)
-            try:
-                event = WorkerEvent.parse_line(line)
-            except (ValueError, json.JSONDecodeError):
-                LOG.warning("无效 worker 输出: %s", line)
-                continue
-            update: dict[str, object] = {}
-            if event.type == "progress":
-                update = {"progress": event.value or 0, "stage": event.stage}
-            elif event.type == "result":
-                update = {"status": "completed", "progress": 100, "output_path": event.path}
-            elif event.type == "error":
-                update = {"status": "failed", "error": event.message}
-            if update:
-                row = self.database.get_job(job_id)
-                if row and row["status"] not in {"cancelled", "failed"}:
-                    self.database.update_job(job_id, **update)
-            self.event.emit(job_id, event)
+        process = self.processes.get(job_id)
+        if process is not None:
+            self._consume(job_id, "stdout", bytes(process.readAllStandardOutput()))
 
     def _read_error(self, job_id: str) -> None:
-        error = _decode_output(bytes(self.processes[job_id].readAllStandardError())).strip()
-        if error:
-            self._append_log(job_id, "stderr", error + "\n")
-            LOG.error("worker %s stderr: %s", job_id, error)
+        process = self.processes.get(job_id)
+        if process is not None:
+            self._consume(job_id, "stderr", bytes(process.readAllStandardError()))
+
+    def _consume(self, job_id: str, channel: str, chunk: bytes) -> None:
+        records = lines(self.buffers if channel == "stdout" else self._errors, job_id, chunk)
+        append_log(self.jobs_dir / job_id / "worker.log", channel, records)
+        if channel == "stderr":
+            for line in records:
+                LOG.error("worker %s stderr: %s", job_id, line)
+            return
+        for line in records:
+            if job_id in self._cancelled:
+                continue
+            try:
+                event = WorkerEvent.parse_line(line)
+            except ValueError:
+                LOG.warning("无效 worker 输出: %s", line[:500])
+                continue
+            # Output is provisional until the process exits cleanly. Even an error
+            # following a result should be retained instead of publishing success.
+            if event.type == "result":
+                self._results.setdefault(job_id, event)
+                continue
+            if event.type == "error":
+                self._results.pop(job_id, None)
+            elif job_id in self._results:
+                continue
+            if event.type == "progress":
+                state = (event.stage, event.value)
+                if self._progress.get(job_id) == state:
+                    continue
+                self._progress[job_id] = state
+            fields = event.job_update()
+            if fields and not self.database.update_job(job_id, only_if=ACTIVE, **fields):
+                continue
+            self.event.emit(job_id, event)
 
     def _done(self, job_id: str, exit_code: int) -> None:
         if job_id not in self.processes:
             return
         self._read(job_id)
         self._read_error(job_id)
+        # A final, otherwise valid JSON event need not have a trailing newline.
+        if self.buffers.get(job_id):
+            self._consume(job_id, "stdout", b"\n")
+        if self._errors.get(job_id):
+            self._consume(job_id, "stderr", b"\n")
+        if job_id not in self.processes:
+            return
+        result = self._results.get(job_id)
+        if exit_code:
+            self.database.update_job(
+                job_id,
+                only_if=(*ACTIVE, "completed"),
+                status="failed",
+                output_path=None,
+                error=f"工作进程异常退出（{exit_code}）",
+            )
+        elif result:
+            if not self.database.update_job(job_id, only_if=ACTIVE, **result.job_update()):
+                result = None
+        else:
+            self.database.update_job(
+                job_id,
+                only_if=ACTIVE,
+                status="failed",
+                error="工作进程已退出，未返回有效结果",
+            )
         row = self.database.get_job(job_id)
         success = bool(row and row["status"] == "completed" and exit_code == 0)
-        if row and (row["status"] == "running" or (row["status"] == "completed" and exit_code != 0)):
-            self.database.update_job(job_id, status="failed", error=f"工作进程异常退出（{exit_code}）")
-        self._append_log(job_id, "manager", f"process_exit={exit_code} success={success}\n")
+        self._append_log(job_id, "manager", f"process_exit={exit_code} success={success}")
+        self._release(job_id)
+        if success and result is not None:
+            self.event.emit(job_id, result)
+        self.finished.emit(job_id, success)
+        if self._pending:
+            self._drain_timer.start(0)
+
+    def _release(self, job_id: str) -> None:
         process = self.processes.pop(job_id, None)
         self.buffers.pop(job_id, None)
+        self._errors.pop(job_id, None)
+        self._cancelled.discard(job_id)
+        self._progress.pop(job_id, None)
+        self._results.pop(job_id, None)
         if process is not None:
             process.deleteLater()
-        self.finished.emit(job_id, success)
+
+    def _launch_failed(self, job_id: str, detail: str) -> None:
+        message = "工作进程无法启动：" + detail
+        self._append_log(job_id, "manager", message)
+        self.database.update_job(job_id, only_if=ACTIVE, status="failed", error=message)
 
     def _process_error(self, job_id: str, error: QProcess.ProcessError) -> None:
-        if error != QProcess.ProcessError.FailedToStart or job_id not in self.processes:
-            return
-        message = self.processes[job_id].errorString()
-        self.database.update_job(job_id, status="failed", error="工作进程无法启动：" + message)
-        self._done(job_id, -1)
+        if error == QProcess.ProcessError.FailedToStart and job_id in self.processes:
+            self._launch_failed(job_id, self.processes[job_id].errorString())
+            self._done(job_id, -1)
 
     def _append_log(self, job_id: str, channel: str, content: str) -> None:
-        if not content:
-            return
-        log_path = self.root / "workspace" / "jobs" / job_id / "worker.log"
-        try:
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            timestamp = datetime.now(timezone.utc).isoformat()
-            with log_path.open("a", encoding="utf-8", newline="") as handle:
-                for line in content.splitlines(keepends=True):
-                    suffix = "" if line.endswith(("\n", "\r")) else "\n"
-                    handle.write(f"{timestamp} [{channel}] {line}{suffix}")
-        except OSError:
-            LOG.exception("无法写入 worker 日志：%s", log_path)
+        append_log(self.jobs_dir / job_id / "worker.log", channel, [content] if content else [])

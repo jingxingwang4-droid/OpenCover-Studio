@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-import os
-import json
 import ctypes
+import json
+import os
 import platform
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 
@@ -41,50 +41,78 @@ def _memory_profile(vram: float | None) -> str:
     return "高质量"
 
 
-def detect_hardware(local_ffmpeg: str | None = None, torch_python: str | None = None, workspace: str | None = None) -> HardwareInfo:
+def detect_hardware(
+    local_ffmpeg: str | None = None, torch_python: str | None = None, workspace: str | None = None
+) -> HardwareInfo:
     gpu = vram = driver = cuda = compute = None
     smi = shutil.which("nvidia-smi")
     if smi:
         try:
-            query = subprocess.run(
-                [smi, "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=8,
-                check=True,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            ).stdout.strip().splitlines()[0]
+            query = (
+                subprocess.run(
+                    [
+                        smi,
+                        "--query-gpu=name,memory.total,driver_version",
+                        "--format=csv,noheader,nounits",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=8,
+                    check=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                .stdout.strip()
+                .splitlines()[0]
+            )
             parts = [part.strip() for part in query.split(",")]
             gpu, vram_mb, driver = parts[:3]
             vram = round(float(vram_mb) / 1024, 1)
             banner = subprocess.run(
-                [smi], capture_output=True, text=True, timeout=8,
+                [smi],
+                capture_output=True,
+                text=True,
+                timeout=8,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             ).stdout
-            match = re.search(r"CUDA Version:\s*([\d.]+)", banner)
+            match = re.search(r"CUDA (?:UMD )?Version:\s*([\d.]+)", banner)
             cuda = match.group(1) if match else None
             try:
-                compute = subprocess.run(
-                    [smi, "--query-gpu=compute_cap", "--format=csv,noheader"], capture_output=True,
-                    text=True, timeout=8, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                ).stdout.strip().splitlines()[0]
+                compute = (
+                    subprocess.run(
+                        [smi, "--query-gpu=compute_cap", "--format=csv,noheader"],
+                        capture_output=True,
+                        text=True,
+                        timeout=8,
+                        check=True,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    .stdout.strip()
+                    .splitlines()[0]
+                )
             except (OSError, subprocess.SubprocessError, IndexError):
                 compute = None
         except (OSError, ValueError, subprocess.SubprocessError, IndexError):
             pass
     try:
         if os.name == "nt":
+
             class MemoryStatus(ctypes.Structure):
                 _fields_ = [
-                    ("length", ctypes.c_ulong), ("memory_load", ctypes.c_ulong),
-                    ("total_phys", ctypes.c_ulonglong), ("avail_phys", ctypes.c_ulonglong),
-                    ("total_page_file", ctypes.c_ulonglong), ("avail_page_file", ctypes.c_ulonglong),
-                    ("total_virtual", ctypes.c_ulonglong), ("avail_virtual", ctypes.c_ulonglong),
+                    ("length", ctypes.c_ulong),
+                    ("memory_load", ctypes.c_ulong),
+                    ("total_phys", ctypes.c_ulonglong),
+                    ("avail_phys", ctypes.c_ulonglong),
+                    ("total_page_file", ctypes.c_ulonglong),
+                    ("avail_page_file", ctypes.c_ulonglong),
+                    ("total_virtual", ctypes.c_ulonglong),
+                    ("avail_virtual", ctypes.c_ulonglong),
                     ("avail_extended_virtual", ctypes.c_ulonglong),
                 ]
-            memory = MemoryStatus(); memory.length = ctypes.sizeof(memory)
+
+            memory = MemoryStatus()
+            memory.length = ctypes.sizeof(memory)
             if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(memory)):
                 raise OSError("GlobalMemoryStatusEx failed")
             ram_gb = round(memory.total_phys / 1024**3, 1)
@@ -103,8 +131,14 @@ def detect_hardware(local_ffmpeg: str | None = None, torch_python: str | None = 
         )
         try:
             smoke = subprocess.run(
-                [torch_python, "-c", smoke_code], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                timeout=30, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                [torch_python, "-c", smoke_code],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             result = json.loads(smoke.stdout.strip().splitlines()[-1])
             cuda_smoke = result.get("ok") is True
@@ -118,8 +152,17 @@ def detect_hardware(local_ffmpeg: str | None = None, torch_python: str | None = 
     except OSError:
         free = None
     return HardwareInfo(
-        os_name=platform.platform(), cpu=platform.processor() or "未知", ram_gb=ram_gb,
-        gpu=gpu, vram_gb=vram, driver=driver, cuda_reported=cuda,
-        ffmpeg=ffmpeg, memory_profile=_memory_profile(vram), compute_capability=compute,
-        fp16_supported=fp16, cuda_smoke=cuda_smoke, disk_free_gb=free,
+        os_name=platform.platform(),
+        cpu=platform.processor() or "未知",
+        ram_gb=ram_gb,
+        gpu=gpu,
+        vram_gb=vram,
+        driver=driver,
+        cuda_reported=cuda,
+        ffmpeg=ffmpeg,
+        memory_profile=_memory_profile(vram),
+        compute_capability=compute,
+        fp16_supported=fp16,
+        cuda_smoke=cuda_smoke,
+        disk_free_gb=free,
     )

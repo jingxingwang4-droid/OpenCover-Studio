@@ -18,6 +18,12 @@ def main(request_file: str) -> int:
     load_dotenv(Path.cwd() / ".env")
     if not os.getenv("index_root"):
         raise RuntimeError("RVC 后端 .env 缺少 index_root")
+    if request.get('index') and float(request.get('index_rate', 0)) > 0:
+        import faiss
+        # Fail before inference instead of allowing upstream's silent fallback.
+        loaded_index = faiss.read_index(str(request['index']))
+        print(f'RELATIVE_INDEX_ACTUALLY_LOADED {loaded_index.ntotal} {loaded_index.d}', flush=True)
+        del loaded_index
     converter = VC()
     converter.get_vc(str(request["model"]))
     items = request["items"]

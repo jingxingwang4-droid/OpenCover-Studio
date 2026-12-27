@@ -5,8 +5,8 @@ import argparse, ast, json, os, re, shutil, subprocess, sys
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / 'workspace/package_v02'
 DEST = ROOT / 'release/_private'
-RUNTIMES = ['diffsinger_legacy_runtime.py', 'diffsinger_score_frontend.py', 'game_runtime.py',
-            'alignment_runtime.py', 'score_refinement_runtime.py', 'rvc_batch_runtime.py', 'vocalparse_runtime.py']
+RUNTIMES = ['yue2_runtime.py',
+            'alignment_runtime.py', 'rvc_batch_runtime.py', 'vocalparse_runtime.py']
 EXCLUDE = {'.git', '__pycache__', '.pytest_cache', '.cache', '.mypy_cache', '.ruff_cache',
            'tests', 'test', 'docs', '.github', 'node_modules'}
 
@@ -173,21 +173,16 @@ def assemble(edition):
         if p.is_dir():shutil.rmtree(p)
         elif p.exists():p.unlink()
     backends=['msst','uvr5','rvc','ddsp']
-    if edition=='full':backends+=['alignment','game','diffsinger','vocalparse']
+    if edition=='full':backends+=['alignment','yue2','vocalparse']
     for name in backends:
         source=ROOT/'external_backends'/name; dest=target/'external_backends'/name
         print('COPY',edition,name,flush=True)
         copytree(source,dest)
         runtime=source/'runtime'
         if runtime.exists():portable_runtime(runtime,dest/'runtime')
-        if name=='diffsinger':
-            # Legacy dependencies are an overlay consumed by the RVC interpreter.
-            for rel in ['legacy_runtime/Scripts','DiffSinger']:
-                p=dest/rel
-                if p.exists():shutil.rmtree(p)
     (target/'external_backends/rvc/.env').write_text('weight_root=models\nweight_uvr5_root=\nindex_root=models\nrmvpe_root=models\nhubert_path=models/hubert_base.pt\nsave_uvr_path=../../workspace/outputs\nTEMP=../../workspace/temp/rvc\npretrained=\n',encoding='utf-8')
     (target/'PRIVATE_EDITION').write_text('测试版0.2',encoding='utf-8')
-    if edition=='full':(target/'LYRIC_EDITION').write_text('GAME + DiffSinger',encoding='utf-8')
+    if edition=='full':(target/'LYRIC_EDITION').write_text('YuE2',encoding='utf-8')
     for name in ('LICENSE','THIRD_PARTY_NOTICES.md','RESOURCE_SOURCES.md'):
         shutil.copy2(ROOT/name,target/name)
     for name in ['outputs','jobs','logs','cache','temp']:(target/'workspace'/name).mkdir(parents=True,exist_ok=True)

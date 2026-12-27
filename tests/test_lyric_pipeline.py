@@ -291,7 +291,7 @@ def test_lyric_preflight_rejects_unknown_generator(tmp_path: Path) -> None:
     source.write_bytes(b"audio")
     voice = VoiceModel(id="voice", display_name="Voice", engine="rvc", model_files=["model.pth"])
     request = LyricCoverRequest(source, "rvc", voice, "原词", "新词", generator="unknown")
-    assert "当前改词翻唱只支持 GAME + DiffSinger；请重新创建历史任务" in LyricCoverPipeline(tmp_path).preflight(request)
+    assert "改词翻唱仅支持 YuE2，请重新创建历史任务" in LyricCoverPipeline(tmp_path).preflight(request)
 
 
 def test_lyric_preflight_requires_human_review_before_generation(tmp_path: Path) -> None:

@@ -7,7 +7,6 @@ from typing import Literal
 import numpy as np
 import soundfile as sf
 
-
 VoiceGender = Literal["auto", "male", "female", "unknown"]
 
 
@@ -27,20 +26,22 @@ def analyze_vocal_pitch(path: Path, *, max_frames: int = 600) -> PitchAnalysis:
     stable voiced material is available, so automatic mode never guesses from
     silence or accompaniment leakage.
     """
-    audio, rate = sf.read(path, always_2d=True, dtype="float32")
-    mono = audio.mean(axis=1)
-    frame_size = max(1024, round(rate * 0.050))
-    hop = max(1, round(rate * 0.025))
-    if len(mono) < frame_size:
-        return PitchAnalysis(None, "unknown", 0, 0.0)
-
-    starts = np.arange(0, len(mono) - frame_size + 1, hop)
-    if len(starts) > max_frames:
-        starts = starts[np.linspace(0, len(starts) - 1, max_frames, dtype=int)]
-    rms = np.asarray([
-        np.sqrt(np.mean(np.square(mono[start:start + frame_size]), dtype=np.float64))
-        for start in starts
-    ])
+    if max_frames < 1:
+        raise ValueError("max_frames must be positive")
+    # Read only the chosen windows. Memory cost is bounded even for a long WAV.
+    with sf.SoundFile(path) as stream:
+        rate = stream.samplerate
+        frame_size = max(1024, round(rate * 0.050))
+        hop = max(1, round(rate * 0.025))
+        if len(stream) < frame_size:
+            return PitchAnalysis(None, "unknown", 0, 0.0)
+        count = 1 + (len(stream) - frame_size) // hop
+        starts = np.linspace(0, count - 1, min(count, max_frames), dtype=int) * hop
+        frames = np.empty((len(starts), frame_size), dtype=np.float32)
+        for i, start in enumerate(starts):
+            stream.seek(int(start))
+            frames[i] = stream.read(frame_size, always_2d=True, dtype="float32").mean(axis=1)
+    rms = np.sqrt(np.mean(np.square(frames), axis=1, dtype=np.float64))
     nonzero = rms[rms > 1e-5]
     if not len(nonzero):
         return PitchAnalysis(None, "unknown", 0, 0.0)
@@ -52,17 +53,17 @@ def analyze_vocal_pitch(path: Path, *, max_frames: int = 600) -> PitchAnalysis:
     estimates: list[float] = []
     correlations: list[float] = []
     fft_size = 1 << (frame_size * 2 - 1).bit_length()
-    for start, level in zip(starts, rms, strict=True):
+    adjustment = (frame_size - np.arange(min_lag, max_lag + 1)) / frame_size
+    for frame, level in zip(frames, rms, strict=True):
         if level < energy_gate:
             continue
-        frame = mono[start:start + frame_size]
         frame = (frame - float(frame.mean())) * window
         spectrum = np.fft.rfft(frame, fft_size)
         acf = np.fft.irfft(spectrum * np.conj(spectrum), fft_size)[:frame_size]
         if acf[0] <= 1e-9:
             continue
-        search = acf[min_lag:max_lag + 1] / np.maximum(
-            acf[0] * (frame_size - np.arange(min_lag, max_lag + 1)) / frame_size,
+        search = acf[min_lag : max_lag + 1] / np.maximum(
+            acf[0] * adjustment,
             1e-9,
         )
         peak_offset = int(np.argmax(search))
@@ -98,8 +99,10 @@ def resolve_auto_pitch(
     analysis: PitchAnalysis | None = None,
 ) -> tuple[int, Literal["male", "female", "unknown"]]:
     detected: Literal["male", "female", "unknown"] = (
-        analysis.gender if source_gender == "auto" and analysis is not None
-        else source_gender if source_gender in {"male", "female"}
+        analysis.gender
+        if source_gender == "auto" and analysis is not None
+        else source_gender
+        if source_gender in {"male", "female"}
         else "unknown"
     )
     octave = 0

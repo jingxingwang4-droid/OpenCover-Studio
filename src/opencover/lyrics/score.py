@@ -1,11 +1,16 @@
 from __future__ import annotations
+
 import re
-from pathlib import Path
 from dataclasses import replace
+from pathlib import Path
+
 import numpy as np
 import soundfile as sf
-from opencover.lyrics.processing import LyricSegment
+
 from opencover.lyrics.midi import MidiNote
+from opencover.lyrics.processing import LyricSegment
+from opencover.lyrics.processing import lyric_text_identity as lyric_text_identity
+
 
 def _resample(values: np.ndarray, target_frames: int) -> np.ndarray:
     if target_frames <= 0:
@@ -19,7 +24,9 @@ def _resample(values: np.ndarray, target_frames: int) -> np.ndarray:
     return np.interp(new, old, values).astype(np.float32)
 
 
-def melody_for_text(text: str, duration: float, events: list[tuple[float, float, str]]) -> tuple[str, str, str]:
+def melody_for_text(
+    text: str, duration: float, events: list[tuple[float, float, str]]
+) -> tuple[str, str, str]:
     """Map score notes to Chinese words while retaining phrase rests.
 
     GAME/MIDI events contain timing, not lyric alignment.  When there are more
@@ -33,7 +40,9 @@ def melody_for_text(text: str, duration: float, events: list[tuple[float, float,
 
 
 def _melody_from_windows(
-    clean: str, duration: float, windows: list[list[tuple[float, float, str]]],
+    clean: str,
+    duration: float,
+    windows: list[list[tuple[float, float, str]]],
 ) -> tuple[str, str, str]:
     output_text: list[str] = []
     pitches: list[str] = []
@@ -58,7 +67,9 @@ def _melody_from_windows(
 
 
 def melody_windows_for_text(
-    text: str, duration: float, events: list[tuple[float, float, str]],
+    text: str,
+    duration: float,
+    events: list[tuple[float, float, str]],
     character_timings: list[tuple[float, float]] | None = None,
 ) -> tuple[str, list[list[tuple[float, float, str]]]]:
     """Assign score notes by elapsed phrase time, not by raw note count.
@@ -94,7 +105,9 @@ def melody_windows_for_text(
         boundaries = [0]
         active_start = ordered[0][0]
         active_span = ordered[-1][1] - active_start
-        use_aligned_timings = character_timings is not None and len(character_timings) == character_count
+        use_aligned_timings = (
+            character_timings is not None and len(character_timings) == character_count
+        )
         previous = 0
         for index in range(1, character_count):
             target = (
@@ -110,9 +123,7 @@ def melody_windows_for_text(
                 key=lambda candidate: (
                     round(
                         abs(ordered[candidate - 1][1] - target)
-                        + max(0.0, 0.20 - (
-                            ordered[candidate - 1][1] - ordered[previous][0]
-                        )) * 2.0,
+                        + max(0.0, 0.20 - (ordered[candidate - 1][1] - ordered[previous][0])) * 2.0,
                         9,
                     ),
                     candidate,
@@ -122,11 +133,13 @@ def melody_windows_for_text(
             previous = cut
         boundaries.append(event_count)
         windows = [
-            ordered[boundaries[index]:boundaries[index + 1]]
-            for index in range(character_count)
+            ordered[boundaries[index] : boundaries[index + 1]] for index in range(character_count)
         ]
     else:
-        assignments = [min(event_count - 1, index * event_count // character_count) for index in range(character_count)]
+        assignments = [
+            min(event_count - 1, index * event_count // character_count)
+            for index in range(character_count)
+        ]
         counts = [assignments.count(index) for index in range(event_count)]
         offsets = [0] * event_count
         for index in range(character_count):
@@ -143,7 +156,8 @@ def melody_windows_for_text(
 
 
 def character_timings_from_alignment(
-    text: str, alignment: dict[str, object],
+    text: str,
+    alignment: dict[str, object],
 ) -> list[tuple[float, float]] | None:
     """Read character windows from a forced-alignment result.
 
@@ -165,7 +179,8 @@ def character_timings_from_alignment(
             if not isinstance(word, dict):
                 continue
             characters = [
-                character for character in str(word.get("word", ""))
+                character
+                for character in str(word.get("word", ""))
                 if "\u4e00" <= character <= "\u9fff"
             ]
             if not characters:
@@ -181,10 +196,12 @@ def character_timings_from_alignment(
                 if end == start:
                     timings.append((start, end))
                 else:
-                    timings.append((
-                        start + (end - start) * index / len(characters),
-                        start + (end - start) * (index + 1) / len(characters),
-                    ))
+                    timings.append(
+                        (
+                            start + (end - start) * index / len(characters),
+                            start + (end - start) * (index + 1) / len(characters),
+                        )
+                    )
     if "".join(found) != expected:
         return None
 
@@ -225,11 +242,6 @@ def character_timings_from_alignment(
     return repaired
 
 
-def lyric_text_identity(text: str) -> str:
-    """Normalize a segment for deciding whether synthesis is necessary."""
-    return "".join(character.lower() for character in text if character.isalnum())
-
-
 def read_game_events(notes_file: Path) -> list[tuple[float, float, str]]:
     events: list[tuple[float, float, str]] = []
     for line in notes_file.read_text(encoding="utf-8").splitlines():
@@ -247,7 +259,9 @@ def read_game_events(notes_file: Path) -> list[tuple[float, float, str]]:
 
 
 def game_melody_for_text(
-    text: str, duration: float, notes_file: Path,
+    text: str,
+    duration: float,
+    notes_file: Path,
     character_timings: list[tuple[float, float]] | None = None,
 ) -> tuple[str, str, str]:
     """Read GAME notes and retain all notes/melismas for DiffSinger."""
@@ -258,21 +272,42 @@ def game_melody_for_text(
     return _melody_from_windows(clean, duration, windows)
 
 
-_NOTE_MIDI = {"C": 0, "C#": 1, "Db": 1, "D": 2, "D#": 3, "Eb": 3, "E": 4,
-              "F": 5, "F#": 6, "Gb": 6, "G": 7, "G#": 8, "Ab": 8,
-              "A": 9, "A#": 10, "Bb": 10, "B": 11}
+_NOTE_MIDI = {
+    "C": 0,
+    "C#": 1,
+    "Db": 1,
+    "D": 2,
+    "D#": 3,
+    "Eb": 3,
+    "E": 4,
+    "F": 5,
+    "F#": 6,
+    "Gb": 6,
+    "G": 7,
+    "G#": 8,
+    "Ab": 8,
+    "A": 9,
+    "A#": 10,
+    "Bb": 10,
+    "B": 11,
+}
 _MIDI_NOTE = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 
 
 def midi_melody_for_text(text: str, duration: float, notes: list[MidiNote]) -> tuple[str, str, str]:
-    return melody_for_text(text, duration, [
-        (note.start, note.end, f"{_MIDI_NOTE[note.pitch % 12]}{note.pitch // 12 - 1}")
-        for note in notes
-    ])
+    return melody_for_text(
+        text,
+        duration,
+        [
+            (note.start, note.end, f"{_MIDI_NOTE[note.pitch % 12]}{note.pitch // 12 - 1}")
+            for note in notes
+        ],
+    )
 
 
 def transpose_note_windows(notes: str, semitones: int) -> str:
     """Transpose DiffSinger note windows without changing window boundaries."""
+
     def transpose(token: str) -> str:
         match = re.fullmatch(r"([A-G](?:#|b)?)(-?\d+)", token)
         if not match:
@@ -281,8 +316,7 @@ def transpose_note_windows(notes: str, semitones: int) -> str:
         return f"{_MIDI_NOTE[midi % 12]}{midi // 12 - 1}"
 
     return " | ".join(
-        " ".join(transpose(token) for token in window.strip().split())
-        for window in notes.split("|")
+        " ".join(transpose(token) for token in window.strip().split()) for window in notes.split("|")
     )
 
 
@@ -300,7 +334,10 @@ def diffsinger_octave_adaptation(note_windows: list[str]) -> int:
 
 
 def trim_segments_to_vocal_activity(
-    segments: list[LyricSegment], vocals: Path, *, minimum_duration: float = 0.25,
+    segments: list[LyricSegment],
+    vocals: Path,
+    *,
+    minimum_duration: float = 0.25,
     outer_only: bool = False,
 ) -> list[LyricSegment]:
     """Trim outer silence that an LRC line-start interval may contain.
@@ -325,10 +362,12 @@ def trim_segments_to_vocal_activity(
             trimmed.append(segment)
             continue
         starts = np.arange(0, len(values) - frame_size + 1, hop)
-        rms = np.asarray([
-            float(np.sqrt(np.mean(np.square(values[start:start + frame_size]), dtype=np.float64)))
-            for start in starts
-        ])
+        rms = np.asarray(
+            [
+                float(np.sqrt(np.mean(np.square(values[start : start + frame_size]), dtype=np.float64)))
+                for start in starts
+            ]
+        )
         peak_rms = float(rms.max(initial=0.0))
         if peak_rms <= 1e-5:
             trimmed.append(segment)
@@ -352,7 +391,8 @@ def trim_segments_to_vocal_activity(
         if breaks.size and not outer_only:
             groups = np.split(active, breaks + 1)
             active = max(
-                groups, key=lambda group: (len(group), float(rms[group].sum()), -int(group[0])),
+                groups,
+                key=lambda group: (len(group), float(rms[group].sum()), -int(group[0])),
             )
         local_begin = max(0, int(starts[int(active[0])]) - pad)
         local_end = min(len(values), int(starts[int(active[-1])]) + frame_size + pad)

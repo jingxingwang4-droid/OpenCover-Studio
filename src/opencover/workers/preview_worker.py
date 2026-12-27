@@ -1,80 +1,104 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import sys
+import uuid
 from pathlib import Path
 
 from opencover.adapters.backends import DDSPAdapter, RVCAdapter
-from opencover.core.retry_policy import convert_with_oom_retry, is_cuda_oom
-from opencover.models.registry import ModelRegistry
+from opencover.core.files import atomic_copy, file_hash, read_json, write_json
+from opencover.core.worker_protocol import emit
+from opencover.pipelines.conversion import convert_voice
+from opencover.pipelines.requests import CoverRequest
+from opencover.workers.runner import WorkerJob, run_worker
 
 
-def emit(kind: str, **data: object) -> None:
-    payload = json.dumps({"type": kind, **data}, ensure_ascii=False) + "\n"
-    sys.stdout.buffer.write(payload.encode("utf-8")); sys.stdout.buffer.flush()
+def _require_conversion(source: Path, generated: Path) -> None:
+    """Reject a dry run even when the WAV header, gain or number of channels changed."""
+    from math import gcd
+
+    import numpy as np
+    import soundfile as sf
+
+    # convert_voice already verifies duration and signal. Compare the decoded
+    # recordings as mono at a common rate, one second at a time.
+    with sf.SoundFile(source) as ref, sf.SoundFile(generated) as test:
+        if test.format not in {"WAV", "WAVEX", "RF64"}:
+            raise RuntimeError("试听输出不是 WAV 文件")
+        divisor = gcd(ref.samplerate, test.samplerate)
+        energy_a = energy_b = product = 0.0
+        while True:
+            a = ref.read(ref.samplerate, always_2d=True)
+            b = test.read(test.samplerate, always_2d=True)
+            if not len(a) or not len(b):
+                break
+            a = a.mean(axis=1)
+            b = b.mean(axis=1)
+            if ref.samplerate != test.samplerate:
+                from scipy.signal import resample_poly
+
+                b = resample_poly(b, ref.samplerate // divisor, test.samplerate // divisor)
+            n = min(len(a), len(b))
+            energy_a += float(np.sum(a[:n] ** 2))
+            energy_b += float(np.sum(b[:n] ** 2))
+            product += float(np.sum(a[:n] * b[:n]))
+    if energy_a <= 0 or energy_b <= 0 or abs(product) >= 0.99996 * (energy_a * energy_b) ** 0.5:
+        raise RuntimeError("试听与输入干声相同或没有有效信号，请检查音色转换后端")
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+def _publish_preview(generated: Path, model_dir: Path, source_name: str) -> Path:
+    """Commit the verified WAV and metadata together, preserving an existing preview on failure."""
+    output = model_dir / "preview.wav"
+    metadata_path = model_dir / "model.json"
+    metadata = read_json(metadata_path)
+    metadata.update(preview=output.name, preview_source="generated", preview_source_audio=source_name)
+    metadata.setdefault("sha256", {})[output.name] = file_hash(generated)
+    previous = generated.with_suffix(".previous.wav") if output.is_file() else None
+    if previous is not None:
+        atomic_copy(output, previous)
+    atomic_copy(generated, output)
+    try:
+        write_json(metadata_path, metadata)
+    except Exception:
+        if previous is None:
+            output.unlink(missing_ok=True)
+        else:
+            # If recovery itself fails, leave the previous file in the job directory.
+            previous.replace(output)
+        raise
+    if previous is not None:
+        previous.unlink(missing_ok=True)
+    return output
+
+
+def execute(job: WorkerJob) -> Path:
+    model = job.voice()
+    source = Path(job.payload["input_path"]).resolve()
+    if source.parent != (job.root / "assets/preview_sources").resolve() or not source.is_file():
+        raise RuntimeError("标准试听干声未安装")
+    request = CoverRequest(source, model.engine, model, model.recommended_pitch, "均衡")
+    job.report("convert", 15, "正在使用标准干声生成试听")
+    generated = job.directory / f".preview-{uuid.uuid4().hex}.wav"
+    try:
+        convert_voice(
+            job.root,
+            request,
+            source,
+            generated,
+            RVCAdapter(job.root / "external_backends/rvc"),
+            DDSPAdapter(job.root / "external_backends/ddsp"),
+            lambda message: job.report("convert", 55, message),
+        )
+        job.send("progress", stage="validate", value=90)
+        _require_conversion(source, generated)
+        output = _publish_preview(generated, model.directory(job.root / "weights"), source.name)
+    finally:
+        generated.unlink(missing_ok=True)
+    job.send("progress", stage="export", value=100)
+    return output
 
 
 def main(request_file: str) -> int:
-    partial: Path | None = None
-    try:
-        data = json.loads(Path(request_file).read_text(encoding="utf-8"))
-        root = Path(data["root"]).resolve()
-        model = ModelRegistry(root / "weights").get(str(data["model_id"]))
-        if model is None:
-            raise RuntimeError("找不到所选音色")
-        source_dir = (root / "assets" / "preview_sources").resolve()
-        source = Path(str(data.get("input_path", ""))).resolve()
-        if source.parent != source_dir or not source.is_file():
-            raise RuntimeError("标准试听干声未安装")
-        model_dir = model.directory(root / "weights")
-        weight = model_dir / model.model_files[0]
-        partial = model_dir / "preview.part.wav"
-        output = model_dir / "preview.wav"
-        partial.unlink(missing_ok=True)
-        emit("status", message="正在使用标准干声生成试听")
-        emit("progress", stage="convert", value=15)
-        if model.engine == "rvc":
-            adapter = RVCAdapter(root / "external_backends" / "rvc")
-            index = model_dir / model.index_files[0] if model.index_files else None
-            converter = lambda chunk, target: adapter.convert(chunk, target, weight, model.recommended_pitch, index)
-        else:
-            adapter = DDSPAdapter(root / "external_backends" / "ddsp")
-            config = model_dir / model.config_files[0] if model.config_files else None
-            converter = lambda chunk, target: adapter.convert(chunk, target, weight, model.recommended_pitch, config)
-        convert_with_oom_retry(
-            source, partial, converter,
-            lambda message: (emit("status", message=message), emit("progress", stage="convert", value=55)),
-        )
-        emit("progress", stage="validate", value=90)
-        if not partial.is_file() or partial.stat().st_size < 1024:
-            raise RuntimeError("试听推理未生成有效 WAV")
-        partial.replace(output)
-        metadata_path = model_dir / "model.json"
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        metadata["preview"] = "preview.wav"
-        metadata["preview_source"] = "generated"
-        metadata["preview_source_audio"] = source.name
-        metadata.setdefault("sha256", {})["preview.wav"] = _sha256(output)
-        metadata_partial = model_dir / "model.json.part"
-        metadata_partial.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
-        metadata_partial.replace(metadata_path)
-        emit("progress", stage="export", value=100)
-        emit("result", path=str(output))
-        return 0
-    except Exception as exc:
-        if partial is not None:
-            partial.unlink(missing_ok=True)
-        emit("error", code="CUDA_OOM" if is_cuda_oom(exc) else "PREVIEW_WORKER_ERROR", message=str(exc))
-        return 1
+    return run_worker(request_file, "preview", emit)
 
 
 if __name__ == "__main__":

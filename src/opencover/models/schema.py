@@ -1,9 +1,28 @@
 from __future__ import annotations
 
-from pathlib import Path
+import re
+from pathlib import Path, PureWindowsPath
 from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
+
+
+def valid_model_id(value: str) -> bool:
+    return bool(re.fullmatch(r"[a-z0-9_\-]+", value)) and not PureWindowsPath(value).is_reserved()
+
+
+def local_asset(value: str) -> str:
+    path = PureWindowsPath(value)
+    if (
+        not value
+        or path.name != value
+        or value in {".", ".."}
+        or value.rstrip(" .") != value
+        or ":" in value
+        or path.is_reserved()
+    ):
+        raise ValueError("音色清单只能引用同一目录中的文件")
+    return value
 
 
 class ModelImportSchema(BaseModel):
@@ -52,9 +71,23 @@ class VoiceModel(BaseModel):
     @field_validator("id")
     @classmethod
     def validate_id(cls, value: str) -> str:
-        if not value or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789_-" for c in value):
+        if not valid_model_id(value):
             raise ValueError("模型 ID 只能包含小写字母、数字、下划线和连字符")
         return value
+
+    @field_validator("model_files", "index_files", "config_files")
+    @classmethod
+    def local_weight_files(cls, names: list[str]) -> list[str]:
+        return [local_asset(name) for name in names]
+
+    @field_validator("avatar", "preview")
+    @classmethod
+    def local_media(cls, name: str | None) -> str | None:
+        return local_asset(name) if name else None
+
+    @property
+    def available(self) -> bool:
+        return self.selectable and self.quality_status != "rejected"
 
     def directory(self, weights_root: Path) -> Path:
         group = "bundled" if self.bundled else "user_models"
@@ -63,10 +96,33 @@ class VoiceModel(BaseModel):
     def inference_signature(self) -> str:
         """Stable cache identity for settings that materially change generated audio."""
         fields = (
-            self.f0_method, self.f0_min, self.f0_max, self.index_rate,
-            self.protect, self.rms_mix_rate, self.silence_threshold_db,
-            self.source_detail_mix, self.source_detail_cutoff_hz,
-            self.converted_treble_db, self.converted_gain,
+            self.f0_method,
+            self.f0_min,
+            self.f0_max,
+            self.index_rate,
+            self.protect,
+            self.rms_mix_rate,
+            self.silence_threshold_db,
+            self.source_detail_mix,
+            self.source_detail_cutoff_hz,
+            self.converted_treble_db,
+            self.converted_gain,
             self.voice_gender,
         )
         return ":".join("" if value is None else str(value) for value in fields)
+
+    def rvc_options(self) -> dict[str, object]:
+        return dict(
+            f0_method=self.f0_method or "rmvpe",
+            index_rate=self.index_rate if self.index_rate is not None else 0.75,
+            protect=self.protect if self.protect is not None else 0.33,
+            rms_mix_rate=self.rms_mix_rate if self.rms_mix_rate is not None else 0.25,
+        )
+
+    def ddsp_options(self) -> dict[str, object]:
+        return dict(
+            f0_method=self.f0_method or "rmvpe",
+            f0_min=self.f0_min or 50,
+            f0_max=self.f0_max or 1100,
+            threshold_db=self.silence_threshold_db if self.silence_threshold_db is not None else -60,
+        )

@@ -1,3 +1,3 @@
 """OpenCover Studio desktop application."""
 
-__version__ = "0.2测试版"
+__version__ = "0.3测试版"

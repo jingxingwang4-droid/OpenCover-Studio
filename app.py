@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import json
 import subprocess
 import sys
 from pathlib import Path
@@ -37,20 +36,22 @@ def _restart_in_project_environment() -> bool:
 
 
 def dispatch() -> int:
+    if len(sys.argv) == 3 and sys.argv[1] == "--worker":
+        # The GUI executable is windowed and has no stdout. Run its console
+        # sibling so legacy callers get the same JSONL events as the queue.
+        if getattr(sys, "frozen", False):
+            worker = Path(sys.executable).with_name("OpenCoverStudioWorker.exe")
+            return subprocess.run(
+                [str(worker), str(Path(sys.argv[2]).resolve())],
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            ).returncode
+        from opencover.workers.runner import run_worker
+
+        return run_worker(sys.argv[2])
+
     if _restart_in_project_environment():
         return 0
-    if len(sys.argv) == 3 and sys.argv[1] == "--worker":
-        request = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
-        if request.get("kind") == "preview":
-            from opencover.workers.preview_worker import main as worker_main
-        elif request.get("kind") == "lyric":
-            from opencover.workers.lyric_cover_worker import main as worker_main
-        elif request.get("kind") == "training":
-            from opencover.workers.voice_training_worker import main as worker_main
-        else:
-            from opencover.workers.original_cover_worker import main as worker_main
-
-        return worker_main(sys.argv[2])
     from opencover.ui.application import main
 
     return main()

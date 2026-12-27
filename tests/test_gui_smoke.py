@@ -1,7 +1,8 @@
 from pathlib import Path
+import wave
 import zipfile
 
-from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
+from PySide6.QtWidgets import QLabel, QMessageBox, QPushButton
 
 from opencover.config import Settings
 from opencover.core.hardware_detector import HardwareInfo
@@ -27,7 +28,9 @@ def test_main_window_constructs(qtbot, tmp_path: Path) -> None:  # type: ignore[
     assert window.windowTitle() == "OpenCover Studio"
     assert window.jobs.root == tmp_path
     assert window.jobs.recovered_jobs == 1
-    assert "rgba(248, 249, 247, 174)" in window.stack.styleSheet()
+    # A broken local background should render the plain fallback without stretching it.
+    assert window.pages["首页"].hero.art.isNull()
+    assert "border-image" not in window.stack.styleSheet()
     assert database.get_job("interrupted")["status"] == "failed"
     assert set(window.pages) == {"首页", "原词翻唱", "改词翻唱 Beta", "音色管理", "音色训练", "任务记录", "组件管理", "设置"}
     history = window.pages["任务记录"]
@@ -36,22 +39,31 @@ def test_main_window_constructs(qtbot, tmp_path: Path) -> None:  # type: ignore[
     home = window.pages["首页"]
     assert "中文歌曲.wav" in home.recent.text()
     cover = window.pages["原词翻唱"]
-    selected = tmp_path / "输入.wav"; selected.write_bytes(b"exists")
+    selected = tmp_path / "输入.wav"
+    with wave.open(str(selected), "wb") as stream:
+        stream.setparams((1, 2, 44100, 0, "NONE", "not compressed"))
+        stream.writeframes(bytes(44100))
     cover.drop.set_path(selected)
     assert cover.input_player.play.isEnabled()
     assert cover.source_voice.currentData() == "auto"
     lyric = window.pages["改词翻唱 Beta"]
     lyric.drop.set_path(selected)
     assert lyric.input_player.play.isEnabled()
-    assert lyric.generator_label.text() == "GAME + DiffSinger"
-    assert '均衡句间音量' in lyric.workflow_note.text()
+    # Let both native decoder threads finish opening the file before Qt teardown.
+    for player in (cover.input_player, lyric.input_player):
+        qtbot.waitUntil(lambda p=player: p.player.duration() == 500)
+        player.set_source(None)
+    assert lyric.generator_label.text() == "YuE2"
+    assert lyric.workflow_note.text() == "YuE2 全曲重唱，重新编配伴奏。导出时长与原曲一致。"
+    assert not hasattr(lyric, "strategy")
     assert lyric.engine.currentData() == "native"
-    assert lyric.voice.currentData() == "diffsinger_native"
+    assert lyric.voice.currentData() == "yue2_native"
     assert not hasattr(lyric, "auto_lyrics")
     assert lyric.recognize.text() == "自动识别歌词"
     lyric.apply_recognized_lyrics("白马过了离原\n三月的天")
     assert lyric.original.toPlainText() == "白马过了离原\n三月的天"
     assert lyric.new.toPlainText() == lyric.original.toPlainText()
+    assert lyric.workflow_note.text() == "YuE2 全曲重唱，重新编配伴奏。导出时长与原曲一致。"
     assert not hasattr(lyric, "midi_file")
     assert not hasattr(lyric, "soulx_prompt_file")
     assert not hasattr(lyric, "soulx_target_file")
@@ -91,7 +103,10 @@ def test_private_edition_replaces_lyric_feature_with_development_page(qtbot, tmp
 
     lyric = window.pages["改词翻唱 Beta"]
     assert lyric.__class__.__name__ == "LyricDevelopmentPage"
-    assert "正在开发中" in {label.text() for label in lyric.findChildren(QLabel)}
+    assert window.pages["首页"].lyric.isHidden()
+    assert window.nav_buttons["改词翻唱 Beta"].isHidden()
+    window.navigate("改词翻唱 Beta")
+    assert window.stack.currentWidget() is window.pages["原词翻唱"]
     assert window.nav_buttons["改词翻唱 Beta"].text() == "改词翻唱"
     components = window.pages["组件管理"]
     assert components.table.rowCount() == 4
@@ -108,6 +123,9 @@ def test_clear_cache_preserves_legacy_uv_python(qtbot, tmp_path: Path, monkeypat
     window = MainWindow(paths, Settings(minimize_to_tray=False), hardware, database)
     qtbot.addWidget(window)
     cache = paths.workspace / "cache"
+    for folder in ("uv-python-ace1", "huggingface", "other-project"):
+        (cache / folder).mkdir()
+        (cache / folder / "keep").write_bytes(b"preserve")
     (cache / "uv-python").mkdir()
     (cache / "uv-python" / "python.exe").write_bytes(b"runtime")
     (cache / "separation").mkdir()
@@ -124,6 +142,8 @@ def test_clear_cache_preserves_legacy_uv_python(qtbot, tmp_path: Path, monkeypat
     history._clear_cache()
 
     assert (cache / "uv-python" / "python.exe").read_bytes() == b"runtime"
+    for folder in ("uv-python-ace1", "huggingface", "other-project"):
+        assert (cache / folder / "keep").read_bytes() == b"preserve"
     assert not (cache / "separation").exists()
     assert not (cache / "voice_conversion").exists()
     assert not (cache / "temporary.bin").exists()

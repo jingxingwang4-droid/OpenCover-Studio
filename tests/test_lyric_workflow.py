@@ -1,5 +1,3 @@
-from pathlib import Path
-
 import numpy as np
 import pytest
 import soundfile as sf
@@ -134,30 +132,58 @@ def test_unified_vocal_does_not_reuse_old_words_when_generation_is_silent(tmp_pa
         assemble_lyric_vocal(source,generated,[(0,1)],tmp_path/'out.wav')
 
 
-def test_selected_voice_converts_the_whole_performance_once(tmp_path,monkeypatch):
+def test_selected_voice_converts_the_whole_performance_once(tmp_path, monkeypatch):
     import shutil
+
+    from opencover.core.files import read_json
     from opencover.models.schema import VoiceModel
-    from opencover.pipelines.lyric_cover import LyricCoverPipeline,LyricCoverRequest
-    from opencover.lyrics.processing import LyricSegment
-    t=np.arange(24000)/8000
-    source=wav(tmp_path/'total_vocals.wav',.1*np.sin(t*1500))
-    vocals=wav(tmp_path/'vocals.wav',.1*np.sin(t*1500))
-    native=wav(tmp_path/'native.wav',.05*np.sin(t*2100))
-    bed=wav(tmp_path/'bed.wav',.05*np.sin(t*750))
-    voice=VoiceModel(id='test',display_name='Test',engine='rvc',model_files=['test.pth'])
-    request=LyricCoverRequest(source,'rvc',voice,'原词','新词')
-    pipeline=LyricCoverPipeline(tmp_path)
-    calls=[]
-    def convert(request,manifest,segments,duration,job,report,reference_vocal=None):
-        calls.append((manifest,segments,reference_vocal))
-        target=job/'audition/02_converted_lead.wav'
-        shutil.copy2(reference_vocal,target)
+    from opencover.pipelines import whole_cover
+    from opencover.pipelines.lyric_cover import LyricCoverPipeline, LyricCoverRequest
+
+    t = np.arange(24000) / 8000
+    source = wav(tmp_path / "source.wav", .1 * np.sin(t * 1500))
+    new = wav(tmp_path / "new_vocal.wav", .05 * np.sin(t * 2100))
+    bed = wav(tmp_path / "new_bed.wav", .05 * np.sin(t * 750))
+    voice = VoiceModel(id="test", display_name="Test", engine="rvc", model_files=["test.pth"])
+    request = LyricCoverRequest(source, "rvc", voice, "原词\n未改", "新词\n未改")
+    pipeline = LyricCoverPipeline(tmp_path)
+    job = tmp_path / "job"
+    calls = []
+
+    def generate(owner, song, work, lyrics, onsets, duration, ffmpeg, report, *, seed):
+        assert seed == 777
+        assert onsets == ()
+        calls.append(("generate", song, lyrics, duration))
+        shutil.copy2(new, work / "audio.wav")
+        return duration
+
+    def stems(owner, song, dest):
+        if song == source:
+            return source, tmp_path / "must_not_use_old_bed.wav"
+        assert song == job / "yue2/audio.wav"
+        return new, bed
+
+    def convert(request, manifest, segments, duration, job, report, reference_vocal=None):
+        calls.append(("convert", reference_vocal, duration))
+        target = job / "audition/02_converted_lead.wav"
+        shutil.copy2(reference_vocal, target)
         return target
-    monkeypatch.setattr(pipeline,'_convert',convert)
-    result=pipeline._render_consistent_voice(request,vocals,bed,native,[(0,1)],
-        [LyricSegment(0,1,'原','新'),LyricSegment(1,3,'词','词')],3,tmp_path,lambda *args:None)
-    assert len(calls)==1
-    assert calls[0][1][0].start==0 and calls[0][1][0].end==3
-    assert len(calls[0][0])==1
-    assert sf.info(calls[0][2]).duration==3
-    assert result[-1]['voice_scope']=='full vocal track'
+
+    def align(mix, original, generated, duration, output, ffmpeg, *, first_lyric):
+        assert first_lyric is None
+        assert original == source and generated == new and mix == job / "yue2/remix.wav"
+        shutil.copy2(mix, output)
+        return dict(frames=sf.info(output).frames, sample_rate=sf.info(output).samplerate)
+
+    monkeypatch.setattr(pipeline, "preflight", lambda req: [])
+    monkeypatch.setattr(whole_cover, "_generate", generate)
+    monkeypatch.setattr(whole_cover, "timing_stems", stems)
+    monkeypatch.setattr(pipeline, "_convert", convert)
+    monkeypatch.setattr(whole_cover, "fit_arrangement", align)
+    result = pipeline.run(request, job)
+    assert sf.info(result).duration == 3
+    assert calls == [("generate", source, "新词\n未改", 3), ("convert", new, 3)]
+    receipt = read_json(job / "validation.json")
+    assert receipt["rendering_scope"] == "entire_input" and not receipt["original_audio_mixed"]
+    assert receipt["changed_segments"] == receipt["unchanged_segments"] == 1
+    assert receipt["rendered_lines"] == 2

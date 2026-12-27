@@ -5,7 +5,9 @@ from opencover.pipelines.original_cover import CoverRequest, OriginalCoverPipeli
 from opencover.audio.pitch import PitchAnalysis, resolve_auto_pitch
 
 
-def test_preflight_reports_missing_real_backends(tmp_path: Path) -> None:
+def test_preflight_reports_missing_real_backends(tmp_path: Path, monkeypatch) -> None:
+    # An installed system FFmpeg would otherwise make this missing-tool case machine dependent.
+    monkeypatch.setenv("PATH", str(tmp_path))
     source = tmp_path / "input.wav"; source.write_bytes(b"not-used")
     voice = VoiceModel(id="voice", display_name="Voice", engine="rvc", model_files=["model.pth"])
     issues = OriginalCoverPipeline(tmp_path).preflight(CoverRequest(source, "rvc", voice, 0, "均衡"))

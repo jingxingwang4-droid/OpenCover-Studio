@@ -2,146 +2,208 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QUrl, Signal
-from PySide6.QtGui import QDragEnterEvent, QDropEvent, QPixmap
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
-from PySide6.QtWidgets import (
-    QFileDialog, QFrame, QHBoxLayout, QLabel, QPushButton, QSlider, QVBoxLayout, QWidget,
-)
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QDragEnterEvent, QDropEvent
+from PySide6.QtWidgets import QFileDialog, QFrame, QHBoxLayout, QWidget
 
+from .design import (
+    Avatar,
+    ShortLabel,
+    background,
+    badge,
+    button,
+    hbox,
+    paint_art,
+    refresh_style,
+    vbox,
+)
+from .glass import GlassPanel
+from .icons import ACCENT, glyph
+from .playback import AudioPlayer as AudioPlayer
 
 AUDIO_FILTER = "音频文件 (*.wav *.flac *.mp3 *.m4a *.aac *.ogg);;所有文件 (*)"
+AUDIO_TYPES = {".wav", ".flac", ".mp3", ".m4a", ".aac", ".ogg"}
 
 
 class AudioDropArea(QFrame):
     path_changed = Signal(str)
 
-    def __init__(self, parent: QWidget | None = None):
+    def __init__(self, parent: QWidget | None = None, *, compact=False, assets=None):
         super().__init__(parent)
+        self.path = None
+        self.compact = compact
+        self.art = background(assets, 3) if assets and not compact else None
+        self.setObjectName("DropArt" if self.art else "DropArea")
+        self.setAccessibleName("导入歌曲")
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAcceptDrops(True)
-        self.setMinimumHeight(116)
-        self.setStyleSheet("QFrame { background:#fafbfa; border:1px dashed #9caaac; border-radius:6px; }")
-        layout = QVBoxLayout(self)
-        self.label = QLabel("拖入歌曲，或点击选择音频")
-        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.label.setStyleSheet("border:0; font-size:15px; color:#506066;")
-        layout.addWidget(self.label)
-        self.path: Path | None = None
+        self.setMinimumHeight(72 if compact else 106)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(15, 10, 15, 10)
+        row.setSpacing(13)
+        self.symbol = badge("upload", 22, ACCENT, 44)
+        row.addWidget(self.symbol)
+        stack = vbox(4)
+        self.label = ShortLabel("拖入歌曲" if compact else "拖入一首歌，或点击选择文件", "Subhead")
+        self.hint = ShortLabel(
+            "支持常用音频格式" if compact else "支持 WAV、FLAC、MP3、M4A、AAC 和 OGG", "MutedSmall"
+        )
+        stack.addWidget(self.label)
+        stack.addWidget(self.hint)
+        row.addLayout(stack, 10)
+        if self.art:
+            row.addStretch(6)
+        row.setAlignment(stack, Qt.AlignmentFlag.AlignVCenter)
+        self.pick = button("选择歌曲", "folder", "", self.browse)
+        row.addWidget(self.pick)
 
-    def mousePressEvent(self, event):  # type: ignore[no-untyped-def]
-        if event.button() == Qt.MouseButton.LeftButton:
-            selected, _ = QFileDialog.getOpenFileName(self, "选择歌曲", "", AUDIO_FILTER)
-            if selected:
-                self.set_path(Path(selected))
+    def paintEvent(self, event):
+        if not self.art:
+            return super().paintEvent(event)
+        paint_art(
+            self,
+            self.art,
+            0.59,
+            0.23,
+            active=self.property("drag") or self.hasFocus() or self.underMouse(),
+            radius=11,
+        )
 
-    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if event.mimeData().hasUrls() and len(event.mimeData().urls()) == 1:
-            path = Path(event.mimeData().urls()[0].toLocalFile())
-            if path.suffix.lower() in {".wav", ".flac", ".mp3", ".m4a", ".aac", ".ogg"}:
-                event.acceptProposedAction()
+    def enterEvent(self, event):
+        self.update()
+        super().enterEvent(event)
 
-    def dropEvent(self, event: QDropEvent) -> None:
-        self.set_path(Path(event.mimeData().urls()[0].toLocalFile()))
+    def leaveEvent(self, event):
+        self.update()
+        super().leaveEvent(event)
 
-    def set_path(self, path: Path) -> None:
+    def browse(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择歌曲", str(self.path.parent) if self.path else "", AUDIO_FILTER
+        )
+        if path:
+            self.set_path(Path(path))
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.pos()):
+            self.browse()
+
+    def keyPressEvent(self, event):
+        if event.key() in {Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space}:
+            self.browse()
+        else:
+            super().keyPressEvent(event)
+
+    def _drag(self, active):
+        self.setProperty("drag", active)
+        refresh_style(self)
+
+    def dragEnterEvent(self, event: QDragEnterEvent):
+        urls = event.mimeData().urls()
+        if (
+            len(urls) == 1
+            and urls[0].isLocalFile()
+            and Path(urls[0].toLocalFile()).suffix.lower() in AUDIO_TYPES
+        ):
+            self._drag(True)
+            event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event):
+        self._drag(False)
+
+    def dropEvent(self, event: QDropEvent):
+        self._drag(False)
+        urls = event.mimeData().urls()
+        if len(urls) != 1:
+            return
+        path = Path(urls[0].toLocalFile())
+        if path.is_file() and path.suffix.lower() in AUDIO_TYPES:
+            self.set_path(path)
+            event.acceptProposedAction()
+
+    def set_path(self, path: Path):
         self.path = path
-        self.label.setText(f"已选择：{path.name}\n{path.parent}")
+        self.symbol.setPixmap(glyph("track", ACCENT, 22))
+        self.label.setText(path.name)
+        self.pick.setText("更换歌曲")
+        size = ""
+        try:
+            size = f"   ·   {path.stat().st_size / 2**20:.1f} MB"
+        except OSError:
+            pass
+        hint = f"{path.suffix[1:].upper()}{size}"
+        self.hint.setText(hint if self.compact else hint + "   ·   拖入新文件即可替换")
+        self.setToolTip(str(path))
+        self.setProperty("loaded", True)
+        refresh_style(self)
         self.path_changed.emit(str(path))
 
 
-class AudioPlayer(QFrame):
-    def __init__(self, parent: QWidget | None = None):
-        super().__init__(parent)
-        self.setObjectName("Panel")
-        self.player = QMediaPlayer(self)
-        self.output = QAudioOutput(self)
-        self.output.setVolume(0.65)
-        self.player.setAudioOutput(self.output)
-        layout = QHBoxLayout(self)
-        self.play = QPushButton("播放")
-        self.play.setEnabled(False)
-        self.position = QSlider(Qt.Orientation.Horizontal)
-        self.position.setRange(0, 0)
-        self.time = QLabel("00:00 / 00:00")
-        self.volume = QSlider(Qt.Orientation.Horizontal)
-        self.volume.setObjectName("VolumeSlider")
-        self.volume.setToolTip("播放音量")
-        self.volume.setFixedWidth(88)
-        self.volume.setRange(0, 100)
-        self.volume.setValue(65)
-        layout.addWidget(self.play)
-        layout.addWidget(self.position, 1)
-        layout.addWidget(self.time)
-        layout.addWidget(QLabel("音量"))
-        layout.addWidget(self.volume)
-        self.play.clicked.connect(self.toggle)
-        self.player.durationChanged.connect(lambda d: self.position.setRange(0, d))
-        self.player.positionChanged.connect(self._position)
-        self.position.sliderMoved.connect(self.player.setPosition)
-        self.volume.valueChanged.connect(lambda value: self.output.setVolume(value / 100.0))
-
-    def set_source(self, path: Path | None) -> None:
-        valid = bool(path and path.is_file())
-        self.play.setEnabled(valid)
-        self.player.setSource(QUrl.fromLocalFile(str(path))) if valid else self.player.setSource(QUrl())
-
-    def toggle(self) -> None:
-        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-            self.player.pause()
-            self.play.setText("播放")
-        else:
-            self.player.play()
-            self.play.setText("暂停")
-
-    def _position(self, value: int) -> None:
-        self.position.setValue(value)
-        duration = self.player.duration()
-        fmt = lambda ms: f"{ms // 60000:02d}:{(ms // 1000) % 60:02d}"
-        self.time.setText(f"{fmt(value)} / {fmt(duration)}")
+LEGACY_PLACEHOLDERS = {
+    "13cdaf5b4f46772a625446ca372e2a379e2a4c14fdbfc8512643b76b41dd733c",
+    "a66298716635113834da2947f75e928e1999885bf45836ad767d4e79d6080bb6",
+    "7be532d198d1426102ede8c1e04e931011ddd0ff69844eee36df7753c0667ae6",
+}
 
 
-class VoiceCard(QFrame):
+def model_picture(model, directory: Path):
+    photo = directory / model.avatar if model.avatar else None
+    if photo and photo.is_file():
+        # Legacy imports used a Latin-only font, producing identical missing-glyph boxes.
+        # Only override the built-in placeholders, without altering any model files.
+        if photo.name == "avatar.webp" and not any(directory.glob("avatar_original.*")):
+            from opencover.core.files import file_hash
+
+            if photo.stat().st_size < 4096 and file_hash(photo) in LEGACY_PLACEHOLDERS:
+                return None
+        return photo
+    if "toyokawa_sakiko" in model.id and len(directory.parents) > 3:
+        return directory.parents[3] / "assets/祥子音色图标.jpg"
+    return None
+
+
+class VoiceCard(GlassPanel):
     selected = Signal(str)
     preview_requested = Signal(str)
     manage_requested = Signal(str)
 
-    def __init__(self, model, directory: Path, parent: QWidget | None = None):  # type: ignore[no-untyped-def]
+    def __init__(self, model, directory: Path, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("Panel")
-        layout = QHBoxLayout(self)
-        avatar = QLabel()
-        avatar.setFixedSize(72, 72)
-        avatar.setStyleSheet("background:#dfe5e3; border-radius:5px;")
-        if model.avatar and (directory / model.avatar).is_file():
-            pixmap = QPixmap(str(directory / model.avatar))
-            avatar.setPixmap(pixmap.scaled(72, 72, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation))
-        text = QVBoxLayout()
-        title = QLabel(model.display_name)
-        title.setObjectName("CardTitle")
-        description = QLabel(model.description or "未填写简介")
-        description.setObjectName("Muted")
-        description.setWordWrap(True)
-        quality = {"verified": "已验证", "experimental": "实验性", "rejected": "不推荐"}.get(model.quality_status, "实验性")
-        tag = QLabel(f"{model.engine.upper()} · {'内置' if model.bundled else '用户导入'} · {quality}")
-        tag.setObjectName("Muted")
-        text.addWidget(title)
-        text.addWidget(description)
-        text.addWidget(tag)
-        buttons = QVBoxLayout()
-        preview = QPushButton("试听" if model.preview else "生成试听")
-        choose = QPushButton("选择")
-        choose.setEnabled(model.selectable and model.quality_status != "rejected")
-        if not choose.isEnabled():
-            choose.setToolTip("该音色已在真实歌曲验证中因质量不合格被停用")
-        manage = QPushButton("管理")
-        choose.setObjectName("Primary")
-        preview.clicked.connect(lambda: self.preview_requested.emit(model.id))
-        choose.clicked.connect(lambda: self.selected.emit(model.id))
-        manage.clicked.connect(lambda: self.manage_requested.emit(model.id))
-        buttons.addWidget(preview)
-        buttons.addWidget(choose)
-        buttons.addWidget(manage)
-        layout.addWidget(avatar)
-        layout.addLayout(text, 1)
-        layout.addLayout(buttons)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(15, 12, 12, 12)
+        row.setSpacing(14)
+        row.addWidget(Avatar(model_picture(model, directory), model.display_name, 60, 13))
+        stack = vbox(5)
+        title = hbox(8)
+        title.addWidget(ShortLabel(model.display_name, "CardTitle"), 1)
+        stack.addLayout(title)
+        quality = {"verified": "已验证", "experimental": "实验性", "rejected": "已停用"}.get(
+            model.quality_status, "实验性"
+        )
+        stack.addWidget(
+            ShortLabel(
+                f"{model.engine.upper()}   ·   {'内置' if model.bundled else '已导入'}   ·   {quality}",
+                "MutedSmall",
+            )
+        )
+        if model.description:
+            stack.addWidget(ShortLabel(model.description.replace("\n", "  "), "MutedSmall"))
+        self.setToolTip(model.description or model.display_name)
+        row.addLayout(stack, 1)
+        has_preview = bool(model.preview and (directory / model.preview).is_file())
+        preview = button(
+            "试听" if has_preview else "生成试听",
+            "play",
+            "Ghost",
+            lambda: self.preview_requested.emit(model.id),
+        )
+        manage = button("管理", None, "", lambda: self.manage_requested.emit(model.id))
+        choose = button("选择", None, "Quiet", lambda: self.selected.emit(model.id))
+        choose.setEnabled(model.available)
+        if not model.available:
+            choose.setToolTip("此音色已停用")
+        row.addWidget(preview)
+        row.addWidget(manage)
+        row.addWidget(choose)

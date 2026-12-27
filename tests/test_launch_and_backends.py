@@ -60,7 +60,7 @@ def test_rvc_adapter_uses_real_cli_module(tmp_path: Path, monkeypatch) -> None:
         calls.append((args, cwd, env))
         output.write_bytes(b"RIFF" + b"\0" * 2048)
 
-    monkeypatch.setattr(backends, "run_checked", fake_run)
+    monkeypatch.setattr("opencover.adapters.voice.run_checked", fake_run)
     adapter = backends.RVCAdapter(root)
     adapter.convert(tmp_path / "输入.wav", output, tmp_path / "voice.pth", 0)
 
@@ -189,7 +189,7 @@ def test_uvr5_accepts_working_launcher(tmp_path: Path, monkeypatch) -> None:
         json.dumps({"smoke_test_passed": True, "pipeline_id": adapter.pipeline_id}),
         encoding="utf-8",
     )
-    monkeypatch.setattr(backends, "_python_launcher_available", lambda runtime: True)
+    monkeypatch.setattr("opencover.adapters.separators._python_launcher_available", lambda runtime: True)
 
     assert adapter.status().runnable is True
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Callable
 
@@ -104,3 +105,80 @@ def convert_with_oom_retry(
             if not is_cuda_oom(exc):
                 raise
     raise RuntimeError(f"CUDA_OOM：已完成 {len(chunk_sizes)} 次分段降级重试，仍然显存不足：{last_error}") from last_error
+
+
+def convert_batch_with_oom_retry(
+    request_file: Path, converter: Callable[[Path], None],
+    notify: Callable[[str], None] | None = None,
+    chunk_sizes: tuple[float, ...] = (30.0, 15.0),
+) -> None:
+    """Retry a batch with one model load per attempt, including all its chunks."""
+    request = json.loads(request_file.read_text(encoding='utf-8'))
+
+    def validate_outputs():
+        for item in request['items']:
+            duration = validate_audio(Path(item['input']))[2]
+            validate_audio(Path(item['output']), require_signal=True, expected_duration=duration)
+
+    try:
+        converter(request_file)
+        validate_outputs()
+        return
+    except Exception as exc:
+        if not is_cuda_oom(exc):
+            raise
+        last_error = exc
+    for attempt, seconds in enumerate(chunk_sizes, 1):
+        if notify:
+            notify(f'检测到显存不足，正在以 {seconds:g} 秒分段批量重试（{attempt}/{len(chunk_sizes)}）')
+        directory = request_file.parent / f'oom_retry_{seconds:g}s'
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            chunks, groups = [], []
+            for item_index, item in enumerate(request['items']):
+                source, input_rate = sf.read(item['input'], dtype='float32', always_2d=True)
+                step = max(input_rate * 2, round(seconds * input_rate))
+                overlap = round(.1 * input_rate)
+                group = []
+                for chunk_index, cursor in enumerate(range(0, len(source), step)):
+                    begin, end = max(0, cursor - overlap), min(len(source), cursor + step)
+                    stem = f'{item_index:03d}_{chunk_index:04d}'
+                    chunk_input = directory / f'{stem}_input.wav'
+                    chunk_output = directory / f'{stem}_output.wav'
+                    sf.write(chunk_input, source[begin:end], input_rate, subtype='PCM_24')
+                    chunk_output.unlink(missing_ok=True)
+                    chunks.append(dict(input=str(chunk_input), output=str(chunk_output)))
+                    group.append((chunk_output, begin, end, cursor))
+                groups.append((item, input_rate, len(source), group))
+            retry_request = directory / 'request.json'
+            retry_request.write_text(json.dumps({**request, 'items': chunks}, ensure_ascii=False), encoding='utf-8')
+            converter(retry_request)
+            for item, input_rate, length, group in groups:
+                combined = None
+                output_rate = None
+                for path, begin, end, cursor in group:
+                    validate_audio(path, expected_duration=(end-begin)/input_rate)
+                    values, rate = sf.read(path, always_2d=True, dtype='float32')
+                    if combined is None:
+                        output_rate = rate
+                        combined = np.zeros((round(length*rate/input_rate), values.shape[1]), dtype='float32')
+                    if rate != output_rate or values.shape[1] != combined.shape[1]:
+                        raise RuntimeError('显存降级分段输出的采样率或声道不一致')
+                    a, b = round(begin*rate/input_rate), round(end*rate/input_rate)
+                    wanted = b-a
+                    values = np.pad(values[:wanted], ((0, max(0, wanted-len(values))), (0, 0)))
+                    overlap_length = round(cursor*rate/input_rate)-a
+                    if overlap_length:
+                        fade = np.linspace(0, 1, overlap_length, endpoint=False, dtype='float32')[:, None]
+                        values[:overlap_length] = combined[a:a+overlap_length]*(1-fade) + values[:overlap_length]*fade
+                    combined[a:b] = values
+                if combined is None:
+                    raise RuntimeError('无法对空音频执行显存降级')
+                sf.write(item['output'], combined, output_rate, subtype='PCM_24')
+            validate_outputs()
+            return
+        except Exception as exc:
+            if not is_cuda_oom(exc):
+                raise
+            last_error = exc
+    raise RuntimeError(f'CUDA_OOM：已完成 {len(chunk_sizes)} 次批量分段重试，仍然显存不足：{last_error}') from last_error
