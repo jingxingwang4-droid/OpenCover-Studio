@@ -1,5 +1,8 @@
 # Model-specific inference tuning. These values affect generated audio and are
 # included in the conversion cache identity by VoiceModel.inference_signature().
+voice_5a170464:
+  index_rate: 0.35
+
 toyokawa_sakiko_rvc:
   voice_gender: female
   f0_method: rmvpe
